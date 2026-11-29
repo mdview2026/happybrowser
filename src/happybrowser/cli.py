@@ -24,7 +24,8 @@
 - AI 用 `hb -e "<代码>"` 最方便：不落盘、不需要文件路径，可多次 -e 依次拼接。
 - `--headless` 可写进 `#!` 头行（`#! --headless --port 9222`），无头模式不占窗口。
 - 语法见 happybrowser.hbscript：注释、#! 头行、let 变量 + ${name} 插值、sleep/echo、
-  debug/info/warn/error 日志 + loglevel、assert 断言、if/elif/else、loop/for 缩进块。
+  debug/info/warn/error 日志 + loglevel、assert 断言、if/elif/else、loop/for 缩进块、
+  ```js 围栏块（多行 JS 原文，免引号、不插值；.hb 变量以 hb 对象注入）。
 - `run 子脚本.hb 参数…`：同进程嵌套执行另一个脚本；子脚本用 ${1}/${2}…、
   ${argc}、${argv} 取参数；变量隔离，日志门槛与失败计数共享。
 - 默认遇错即停（退出码 1）；-c/--continue 继续后续行，结尾汇总失败条数。
@@ -52,8 +53,8 @@ from ._core.browser import Browser
 from ._core.tools import port_is_using
 from ._elements.element import Element
 from ._elements.none_element import NoneElement
-from .errors import BaseError
-from .hbscript import (LOG_LEVELS, Assert, For, If, ListLit, Loop, ScriptError,
+from .errors import BaseError, JavaScriptError
+from .hbscript import (LOG_LEVELS, Assert, For, If, JsBlock, ListLit, Loop, ScriptError,
                        eval_expr, interpolate, parse_let, parse_script, value_of)
 
 STATE_DIR = Path.home() / '.happybrowser'
@@ -395,6 +396,31 @@ def cmd_html(ctx, a):
 
 def cmd_js(ctx, a):
     r = ctx.tab.run_js(a.code)
+    _out(ctx, {'result': r}, repr(r))
+
+
+_JS_BLOCK_PRELUDE = 'var hb = arguments[0];\n'   # .hb 变量表 → 块内 hb.kw / hb['1'] / hb.argv
+_JS_BLOCK_OFFSET = 1                           # 块内第 k 行 = 包后脚本的第 k+1 行（首行是 prelude）
+
+
+def _exec_js_block(ctx, blk, args, env):
+    """```js 围栏块：原文执行，不分词、不插值（${} 是 JS 自己的模板串）。
+
+    - 自己包成函数体再交给库：绕开 run_js 的 is_js_func 启发式（多行代码常以
+      function 开头、以 } 结尾），并让库报的行号与块内行号一一对应。
+    - .hb 变量表作为参数传入，块内用 hb.kw、hb['1']、hb.argc、hb.argv 取用。
+    - JS 抛异常 → 报「块内第 N 行」（外层再补开栏所在行号）。
+    """
+    if args.echo:
+        print(f'+ {blk.raw}', file=sys.stderr)
+    script = 'function(){' + _JS_BLOCK_PRELUDE + blk.code + '\n}'
+    try:
+        r = ctx.tab.run_js(script, dict(env.variables))
+    except JavaScriptError as e:
+        desc = e.desc or str(e)
+        detail = desc.splitlines()[0] if desc else 'JS 执行出错'
+        inner = e.line - _JS_BLOCK_OFFSET if e.line else 0   # 块内行号（1 起）
+        _fail(f'js 块内第 {inner} 行：{detail}' if inner >= 1 else detail)
     _out(ctx, {'result': r}, repr(r))
 
 
@@ -857,6 +883,9 @@ def _dispatch_stmt(ctx, ap, stmt, args, env):
             print(f'[ASSERT] {_where(env)}第 {stmt.lineno} 行：{text}', file=sys.stderr)
             env.failures += 1   # 断言失败 = 记失败、继续跑，收集全部问题
         return
+    if isinstance(stmt, JsBlock):
+        _exec_js_block(ctx, stmt, args, env)
+        return
     _exec_command(ctx, ap, stmt, args, env)
 
 
@@ -1035,6 +1064,8 @@ def _build_parser():
                '再继续接 >> / > 定位链。\n'
                '脚本：hb run flow.hb（或 hb flow.hb）一次进程跑完多行命令；'
                'hb run - 从 stdin 读；hb -e "<代码>" 把代码当参数（可重复 -e 拼多行）。\n'
+               'JS：.hb 里多行/含引号的 JS 用 ```js 围栏块（原文、不插值，变量走 hb.name）；'
+               'hb js "<code>" 仍可单行执行。\n'
                '无头：hb --headless …（不占窗口；端口上有有头实例时自动换端口起无头，不动它）。')
     ap.add_argument('--version', action='version', version=f'hb {__version__}')
     ap.add_argument('-e', '--eval', metavar='CODE', action='append', default=None,
@@ -1089,7 +1120,7 @@ def _build_parser():
             p.add_argument('name', help='属性名')
         p.set_defaults(fn=globals()[f'cmd_{name}'])
 
-    p = sub.add_parser('js', help='在当前页执行 JS', parents=[common])
+    p = sub.add_parser('js', help='在当前页执行 JS（.hb 里多行代码用 ```js 围栏块，免引号）', parents=[common])
     p.add_argument('code')
     p.set_defaults(fn=cmd_js)
 

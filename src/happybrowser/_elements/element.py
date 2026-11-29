@@ -1137,13 +1137,30 @@ def run_js(page_or_ele, script, as_expr, timeout, args=None):
     if not result or 'type' not in result:  # alert 打断执行等场景返回空 result
         return None
     if res.get('exceptionDetails'):
-        desc = str(result.get('description', '')).replace('\n', ' ')
-        raise JavaScriptError(f'{desc} | js: {script}')
+        detail = res['exceptionDetails']
+        desc = str(result.get('description')
+                   or (detail.get('exception') or {}).get('description')
+                   or detail.get('text', '') or 'JS 执行出错')
+        # line / column：CDP 给的是 0 起，这里换成脚本里的 1 起行 / 列
+        line, column = detail.get('lineNumber'), detail.get('columnNumber')
+        raise JavaScriptError(f'{desc.replace(chr(10), " ")} | js: {_js_brief(script)}',
+                              desc=desc,
+                              line=None if line is None else line + 1,
+                              column=None if column is None else column + 1)
 
     try:
         return parse_js_result(page, page_or_ele, result, end_time)
     except Exception:
         raise RuntimeError(f'解析 js 结果失败：{res} | js: {script}')
+
+
+def _js_brief(script, max_lines=3, max_chars=200):
+    """异常信息里回显的脚本：短的原文；长的（如 .hb 的多行围栏块）只留前两行 + 行数。"""
+    lines = script.splitlines()
+    if len(lines) <= max_lines and len(script) <= max_chars:
+        return script
+    head = ' '.join(line.strip() for line in lines[:2])
+    return f'{head[:max_chars]}…（共 {len(lines)} 行）'
 
 
 def parse_js_result(page, ele, result, end_time):

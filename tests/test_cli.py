@@ -267,6 +267,40 @@ def test_eval_syntax_error_needs_no_browser():
     assert r.returncode != 0 and '<-e>' in r.stderr and '第 1 行' in r.stderr
 
 
+def test_run_script_js_fence(port, server, tmp_path):
+    """```js 围栏块：多行原文（' " # ${} 全是字面，免引号），.hb 变量走 hb 对象；抛错报块内行号。"""
+    p = tmp_path / 'fence.hb'
+    p.write_text(f'#! hb --port {port}\n'
+                 f'open {server}\n'
+                 'let kw = "世界"\n'
+                 'loop 2:\n'
+                 '    ```js\n'
+                 '    const q = document.querySelector(\'#q\');   // # \' " 都是字面\n'
+                 '    const i = 7;\n'
+                 '    q.value = `${i}` + hb.kw;              // ${i} 是 JS 模板串，.hb 的循环变量 i 不会插进来\n'
+                 '    return q.value;\n'
+                 '    ```\n'
+                 'js "return document.querySelector(\'#q\').value"\n', encoding='utf-8')
+    r = hb_raw('run', p)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.split()[-3:] == ["'7世界'"] * 3   # open 的两行输出之后：两轮围栏块 + 单行 js
+    # JS 抛异常：外层报开栏行号，内层报块内行号；默认即停
+    p.write_text(f'open {server}\n'
+                 '```js\n'
+                 'const n = document.querySelectorAll(".nope").length;\n'
+                 'if (n !== 1) throw new Error("count=" + n);\n'
+                 '```\n'
+                 'echo after\n', encoding='utf-8')
+    r = hb_raw('--port', port, p)
+    assert r.returncode == 1 and 'after' not in r.stdout
+    assert '第 2 行' in r.stderr and 'js 块内第 2 行：Error: count=0' in r.stderr
+    assert 'document.querySelectorAll' not in r.stderr   # 不回显整段脚本
+    # -e 里同样能写围栏（真实换行）
+    r = hb_raw('--port', port, '-e', f'open {server}\n```js\nreturn document.title\n```')
+    assert r.returncode == 0, r.stderr
+    assert 'hb-cli 测试页' in r.stdout
+
+
 # ----------------------------------------------------------------无头模式
 
 def free_port():

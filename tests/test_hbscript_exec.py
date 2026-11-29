@@ -1,12 +1,30 @@
 # -*- coding: utf-8 -*-
-"""`.hb` 解释器单测（无浏览器）：只用内建命令（let/echo/sleep/log/assert/if/loop/for），
-ctx 用桩、ap 传 None（不会走到 argparse 分发）。"""
+"""`.hb` 解释器单测（无浏览器）：只用内建命令（let/echo/sleep/log/assert/if/loop/for）与 ```js 围栏块
+（tab 用桩记录 run_js 收到的脚本），ap 传 None（不会走到 argparse 分发）。"""
 from happybrowser.cli import _exec_script
+from happybrowser.errors import JavaScriptError
 from happybrowser.hbscript import parse_script
 
 
 class _Ctx:
     json = False
+
+    def __init__(self, tab=None):
+        self.tab = tab
+
+
+class _Tab:
+    """tab 桩：记录 run_js 收到的 (脚本, 参数)，可预设返回值 / 抛出的 JS 错误。"""
+
+    def __init__(self, result=None, error=None):
+        self.calls = []
+        self.result, self.error = result, error
+
+    def run_js(self, script, *args, timeout=None):
+        self.calls.append((script, args))
+        if self.error is not None:
+            raise self.error
+        return self.result
 
 
 class _Args:
@@ -15,12 +33,14 @@ class _Args:
         self.keep_going = keep_going
 
 
-def run(capsys, text, keep_going=False, path=None):
+def run(capsys, text, keep_going=False, path=None, tab=None, echo=False):
     """执行脚本源码 → (退出码, stdout 行列表, stderr 文本)；path 提供脚本路径（嵌套 run 基准）。"""
     script = parse_script(text)
     if path is not None:
         script.path = str(path)
-    code = _exec_script(_Ctx(), None, script, _Args(keep_going))
+    args = _Args(keep_going)
+    args.echo = echo
+    code = _exec_script(_Ctx(tab), None, script, args)
     cap = capsys.readouterr()
     return code, cap.out.strip().splitlines(), cap.err
 
@@ -326,3 +346,55 @@ def test_bool_literals(capsys):
                                  'echo ${true}\n')
     assert code == 0, err
     assert out == ['布尔字面量可用', '覆盖']
+
+
+# ---------------------------------------------------------------- ```js 围栏块
+
+def test_js_block_verbatim_and_vars_injected(capsys):
+    """围栏内不插值（${i} 原样是 JS 模板串）；.hb 变量表作为参数传入，结果照常输出。"""
+    tab = _Tab(result='r1')
+    code, out, err = run(capsys, 'let kw = "世界"\n'
+                                 'loop 2:\n'
+                                 '    ```js\n'
+                                 '    const q = document.querySelector("#kw");\n'
+                                 '    q.value = `${i}` + hb.kw;   // # 不是注释\n'
+                                 '    ```\n'
+                                 '    echo 第 ${i} 次\n'
+                                 '```javascript\nreturn hb.argc\n```\n', tab=tab)
+    assert code == 0, err
+    assert out == ["'r1'", '第 1 次', "'r1'", '第 2 次', "'r1'"]   # 非 --json 时回显 repr
+    script, args = tab.calls[0]
+    assert script == ('function(){var hb = arguments[0];\n'
+                      'const q = document.querySelector("#kw");\n'
+                      'q.value = `${i}` + hb.kw;   // # 不是注释\n}')   # 原文 + 函数体包装
+    assert args == ({'kw': '世界', 'argc': 0, 'argv': [], 'i': 1},)
+    assert tab.calls[2][1] == ({'kw': '世界', 'argc': 0, 'argv': []},)   # 出了循环 i 已还原
+
+
+def test_js_block_echo(capsys):
+    tab = _Tab(result=None)
+    code, _, err = run(capsys, '```js\nreturn 1\nreturn 2\n```\n', tab=tab, echo=True)
+    assert code == 0, err
+    assert '+ js ```…```（2 行）' in err
+
+
+def test_js_block_error_reports_inner_line(capsys, tmp_path):
+    """JS 抛异常：报开栏行号 + 块内行号，只回显异常描述（不刷整段脚本）；默认即停。"""
+    err = JavaScriptError('ReferenceError: nope is not defined     at <anonymous>:3:9 | js: …',
+                          desc='ReferenceError: nope is not defined\n    at <anonymous>:3:9', line=3, column=9)
+    p = tmp_path / 'x.hb'
+    code, out, err_text = run(capsys, '```js\nconst a = 1;\nreturn nope;\n```\necho after\n',
+                              tab=_Tab(error=err), path=p)
+    assert code == 1 and out == []
+    assert 'x.hb 第 1 行' in err_text
+    assert 'js 块内第 2 行：ReferenceError: nope is not defined' in err_text
+    assert 'at <anonymous>' not in err_text and 'const a' not in err_text
+    # 库拿不到行号时只报描述；-c 继续跑后续行
+    code, out, err_text = run(capsys, '```js\nthrow new Error("boom")\n```\necho after\n',
+                              tab=_Tab(error=JavaScriptError('Error: boom | js: …', desc='Error: boom')),
+                              keep_going=True)
+    assert code == 1 and out == ['after']
+    assert '第 1 行）：Error: boom' in err_text and '1 条命令失败' in err_text
+    # 库的 JavaScriptError 不带位置 / 描述时也兼容（只回显原消息）
+    code, _, err_text = run(capsys, '```js\nx\n```\n', tab=_Tab(error=JavaScriptError('SyntaxError: Unexpected token | js: x')))
+    assert code == 1 and '第 1 行）：SyntaxError: Unexpected token' in err_text

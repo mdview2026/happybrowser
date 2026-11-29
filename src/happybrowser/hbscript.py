@@ -35,6 +35,12 @@
                                        子脚本用 ${1}/${2}…、${argc}、${argv} 取参
                                        变量隔离；相对路径相对调用脚本所在目录
 
+    ```js                            ← 围栏块（Markdown 风格）：整段原文交给 js
+    const q = document.querySelector('#kw');   # ' " ${} # 全是字面，可多行、免引号
+    q.value = hb.kw;                          ← .hb 变量以 hb 对象注入（hb.kw / hb['1']）
+    if (!q.value) throw new Error('空');       ← throw 即本行失败（报块内行号）
+    ```
+
 类型（值只有三种，同 Python 直觉）：
 - 数字：`3` / `3.14` / `-2`；字符串：`"…"` / `'…'` 包裹，或含 `: / . # @` 等
   字符的裸词（如 `https://example.com`，它不可能是变量名）；变量：裸标识符。
@@ -58,6 +64,11 @@
   所以 `find #kw` 仍然把 `#kw` 当定位符。
 - 缩进用空格（Tab 按 4 列展开）；块语句以冒号结尾，下一层缩进即语句块。
 - 首 token 误写成 `hb` 会自动剥掉（方便从命令行历史直接粘贴）。
+- ```js 围栏块：开栏行是「缩进 + 三个以上反引号 + js」，到独占一行的闭栏（反引号数
+  不少于开栏）之间全是原文，每行剥掉开栏行的缩进。块内**不分词、不插值、# 不是注释**，
+  所以引号 / 模板串 / 选择器都照 JS 原样写；可以出现在 if/loop 等缩进块里，缩进随块。
+  围栏行后面不能带别的东西；标记不是 js、空块、没有闭栏（或闭栏反引号太少）都报错。
+  单行短探针仍可写 js "return document.title"（引号形式照旧 ${} 插值）。
 """
 from __future__ import annotations
 
@@ -71,6 +82,8 @@ LOG_LEVELS = {'debug': 10, 'info': 20, 'warn': 30, 'error': 40}
 _BLOCK_HEADS = ('if', 'elif', 'else', 'loop', 'for')
 _CMP_OPS = ('==', '!=', '<=', '>=', '<', '>')
 _FALSE_WORDS = {'', '0', 'false', 'no', 'none', 'off'}
+_FENCE_RE = re.compile(r'(`{3,})(.*)')     # 整行以 ≥3 个反引号开头 → 围栏行
+_JS_TAGS = ('js', 'javascript')
 
 
 class ScriptError(ValueError):
@@ -85,6 +98,15 @@ class Command:
     tokens: list[str]    # 已分词的 argv（不含 hb）
     raw: str             # 原始行（--echo 回显用）
     quoted: list = None  # 与 tokens 对齐的「是否引号包裹」标记（类型系统用）
+
+
+@dataclass
+class JsBlock:
+    """```js 围栏块：code 是块内原文（已剥掉开栏缩进），执行时不分词、不插值。"""
+    lineno: int          # 开栏行号（报错定位）
+    code: str
+    raw: str             # --echo 回显用
+    end_lineno: int      # 闭栏行号
 
 
 @dataclass
@@ -488,10 +510,51 @@ class _Line:
     indent: int
     rich: list           # [(text, quoted)]
     raw: str
+    stmt: object = None  # 围栏块：预扫描已生成整个语句（JsBlock），解析时不再分词
 
     @property
     def tokens(self):
         return _texts(self.rich)
+
+
+def _fence(stripped):
+    """strip 后的整行 → (反引号串, 之后的标记串)；不是围栏行返回 None。"""
+    m = _FENCE_RE.match(stripped)
+    return (m.group(1), m.group(2).strip()) if m else None
+
+
+def _parse_fence(rows, pos, lineno, expanded):
+    """开栏行在 rows[pos-1]（第 lineno 行）；收集到闭栏为止的原文 → (_Line, 之后的下标)。
+
+    开栏：缩进 + ≥3 个反引号 + js（或 javascript），后面不能再有东西。
+    闭栏：单独一行、反引号数不少于开栏（缩进不限）。中间每行都是原文：不分词、
+    不插值，# 和引号都算代码；每行剥掉开栏行的缩进前缀（没有前缀就原样保留）。
+    """
+    indent = len(expanded) - len(expanded.lstrip(' '))
+    ticks, info = _fence(expanded.strip())
+    if not info:
+        raise ScriptError(_at(lineno, '围栏块缺少语言标记，写成 ```js（单独的 ``` 只用来结束围栏块）'))
+    if info.lower() not in _JS_TAGS:
+        raise ScriptError(_at(lineno, f'不支持的围栏块标记 {info!r}（目前只支持 ```js）'))
+    prefix = ' ' * indent
+    code_lines = []
+    k = pos
+    while k < len(rows):
+        row = rows[k].expandtabs(4)
+        k += 1
+        stripped = row.strip()
+        close = _fence(stripped) if stripped else None
+        if close and not close[1] and len(close[0]) >= len(ticks):
+            break
+        code_lines.append(row.removeprefix(prefix))   # 没有这段缩进就原样保留
+    else:
+        raise ScriptError(_at(lineno, f'```js 围栏块没有结束标记（需要单独一行 {ticks}，反引号数不能少于开栏）'))
+    if not any(line.strip() for line in code_lines):
+        raise ScriptError(_at(lineno, '```js 围栏块里没有代码'))
+    code = '\n'.join(code_lines)
+    stmt = JsBlock(lineno, code, f'js ```…```（{len(code_lines)} 行）', k)
+    # rich 给个 js + 引号 token 的形态：块后紧跟 elif/else 的判断要看首词，不能是空表
+    return _Line(lineno, indent, [('js', False), (code, True)], stmt.raw, stmt), k
 
 
 def parse_script(text):
@@ -499,11 +562,15 @@ def parse_script(text):
     text = text.removeprefix('\ufeff')   # 记事本存的 UTF-8 BOM
     script = Script()
     lines = []
-    for lineno, raw in enumerate(text.splitlines(), 1):
-        expanded = raw.expandtabs(4)     # Tab 一律按 4 列算，避免混用歧义
+    rows = text.splitlines()
+    i = 0
+    while i < len(rows):
+        lineno = i + 1
+        expanded = rows[i].expandtabs(4)     # Tab 一律按 4 列算，避免混用歧义
         stripped = expanded.strip()
+        i += 1
         if not stripped:
-            continue                     # 空行不参与缩进判断（同 Python）
+            continue                         # 空行不参与缩进判断（同 Python）
         if stripped.startswith('#'):
             if stripped.startswith('#!'):
                 if script.header:
@@ -517,6 +584,10 @@ def parse_script(text):
                     raise ScriptError(f'第 {lineno} 行：#! 后面没有选项')
                 script.header = tokens
             continue                     # 注释行同样不参与缩进判断
+        if _fence(stripped):            # ```js 开栏：吃到闭栏，整段原文算一条语句
+            ln, i = _parse_fence(rows, i, lineno, expanded)
+            lines.append(ln)
+            continue
         try:
             rich = _tokenize_rich(expanded)
         except ScriptError as e:
@@ -578,6 +649,9 @@ class _Parser:
 
     def parse_stmt(self, indent):
         ln = self.lines[self.pos]
+        if ln.stmt is not None:          # 围栏块：整段原文已是现成语句，不分词
+            self.pos += 1
+            return ln.stmt
         tokens = _normalize_head(ln.rich)
         head = tokens[0][0]
         if head == 'if':

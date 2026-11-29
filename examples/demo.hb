@@ -23,7 +23,16 @@ find "p"                              # 找不到会打「未找到」（不中�
 hl @1                                 # 高亮确认找到的是它（@1 引用）
 text @1                               # 读文本，结果走 stdout
 nohl @1                               # 取消高亮
-js "return document.title"
+js "return document.title"           # 单行 JS：引号包裹（短探针够用）
+
+# ---------- 2b. ```js 围栏块：多行 JS 原文，不用跟引号较劲 ----------
+# 块内不分词、不插值：# ' " ${} 全部照 JS 原样写；.hb 变量以 hb 对象注入（hb.kw / hb['1']）
+```js
+const p = document.querySelector('p');   // # 不是 .hb 注释
+if (!p) throw new Error('没找到 <p>');   // throw 即本行失败（报「块内第 N 行」）
+const title = document.title;
+return `${title} / ${p.textContent.trim()}`;   // ${} 是 JS 模板串，.hb 不插值
+```
 
 # ---------- 3. 断言：不成立 → 打 [ASSERT]、记一次失败、继续跑 ----------
 # 表达式里：裸标识符 = 变量（未定义会报错）；字符串字面量加引号；数字直接写

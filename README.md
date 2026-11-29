@@ -152,6 +152,23 @@ else:
 if user: debug 单行内联也可以
 ```
 
+JS 不用再跟引号较劲：多行、或同时含 `'` `"` 的代码写成 ```js 围栏块（Markdown 风格），
+整段**原文**执行——不分词、不插值，`#` `"` `'` `${}` 全部照 JS 原样写：
+
+````hb
+```js                             ← 开栏：缩进 + 三个以上反引号 + js
+const q = document.querySelector('#kw');    // # ' " ${} 都是字面
+q.value = hb.kw;                             // .hb 变量以 hb 对象注入：hb.kw / hb['1'] / hb.argv
+if (!q.value) throw new Error('没输入');     // throw 即本行失败（报「块内第 N 行」）
+return q.value;                               // return 的值回显
+```                             ← 闭栏：单独一行 ```（反引号数不少于开栏）
+````
+
+- 围栏块是一条语句，可以放进 `if:` / `loop:` 等缩进块里（缩进随块，内容自动剥掉开栏的缩进）；
+  块内 `${…}` 是 JS 自己的模板串，不会被 `.hb` 插值（循环变量 `i` 也不会串进去）。
+- 标记不是 `js`、块里没代码、忘了闭栏，都在解析期报错（带开栏行号）；JS 里要输出一行 ``` 时用更长的开栏（````）。
+- 单行短探针仍可写 `js "return document.title"`（引号形式照旧做 `${}` 插值）。
+
 ```bat
 hb run chat.hb          & rem 等价：hb chat.hb
 hb run chat.hb -c       & rem 某行失败也继续，结尾汇总失败条数
@@ -159,7 +176,7 @@ hb run chat.hb --echo   & rem 逐行回显到 stderr（看执行到哪了）
 type script.hb | hb run -   & rem 从 stdin 读脚本
 ```
 
-完整可运行示例（变量/日志/断言/分支/循环全覆盖）：[`examples/demo.hb`](examples/demo.hb)。
+完整可运行示例（变量/日志/断言/分支/循环/```js 围栏块全覆盖）：[`examples/demo.hb`](examples/demo.hb)。
 
 AI / 程序调用不必落盘：代码可以直接作为参数传，`-e` 可重复（按顺序用换行拼接）：
 

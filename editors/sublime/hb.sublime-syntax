@@ -11,6 +11,7 @@ scope: source.hb
 contexts:
   main:
     - include: header
+    - include: fence-js
     - include: comment-line
     - include: string-double
     - include: string-single
@@ -32,6 +33,20 @@ contexts:
   header:
     - match: '\A\s*#!.*$'
       scope: comment.line.shebang.hb
+
+  # ```js 围栏块：开栏到闭栏整段是原文 JS（# 引号 ${} 都不算 .hb 语法）。
+  # 装了 JS 语法包时块内按 JS 高亮，否则按原样文本显示。
+  fence-js:
+    - match: '^[ \t]*(`{3,})[ \t]*(js|javascript)[ \t]*$'
+      captures:
+        1: punctuation.definition.raw.block.hb
+        2: constant.language.name.hb
+      push:
+        - meta_content_scope: markup.raw.code.fenced-js.hb
+        - include: 'scope:source.js'
+        - match: '^[ \t]*`{3,}[ \t]*$'
+          scope: punctuation.definition.raw.block.hb
+          pop: true
 
   # 整行注释
   comment-line:

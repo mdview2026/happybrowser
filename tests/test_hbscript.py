@@ -2,7 +2,7 @@
 """`.hb` 脚本语言单元测试（无浏览器）：分词 / 注释 / 头行 / 变量 / 插值 / 报错。"""
 import pytest
 
-from happybrowser.hbscript import (And, Assert, Cmp, Command, For, If, ListLit, Lit,
+from happybrowser.hbscript import (And, Assert, Cmp, Command, For, If, JsBlock, ListLit, Lit,
                                    Loop, Not, Or, ScriptError, eval_expr, interpolate,
                                    parse_cond, parse_let, parse_script, tokenize, truthy)
 
@@ -283,3 +283,94 @@ def test_truthy():
 def test_tab_indent_expands_to_4():
     script = parse_script('loop 2:\n\techo x\n')
     assert isinstance(script.commands[0], Loop)
+
+
+# ---------------------------------------------------------------- ```js 围栏块
+
+def test_fence_block_verbatim_and_lineno():
+    """围栏内原文：不分词、不插值，# 引号 ${} 全是字面；块前后的行号不受影响。"""
+    script = parse_script('# 注释\n'
+                          'let kw = v\n'
+                          '```js\n'
+                          '# 不是 .hb 注释，也不是头行\n'
+                          "const q = document.querySelector('#kw'); // ' \" 都行\n"
+                          'q.value = `${kw}` + "it\'s";\n'
+                          '```\n'
+                          'echo after\n')
+    blk = script.commands[1]
+    assert isinstance(blk, JsBlock)
+    assert blk.lineno == 3 and blk.end_lineno == 7
+    assert blk.code == ("# 不是 .hb 注释，也不是头行\n"
+                        "const q = document.querySelector('#kw'); // ' \" 都行\n"
+                          'q.value = `${kw}` + "it\'s";')
+    assert blk.raw == 'js ```…```（3 行）'
+    assert script.commands[2].tokens == ['echo', 'after'] and script.commands[2].lineno == 8
+
+
+def test_fence_tag_case_and_alias():
+    for tag in ('js', 'javascript', 'JS', 'JavaScript', '  js  '):
+        blk = parse_script(f'```{tag}\nreturn 1\n```\n').commands[0]
+        assert isinstance(blk, JsBlock) and blk.code == 'return 1'
+
+
+def test_fence_inside_indented_block_dedents():
+    """围栏可写在 if/loop 块里：缩进随块，内容剥掉开栏行的缩进；块后还能接 elif。"""
+    script = parse_script('loop 2:\n'
+                          '    if i == 1:\n'
+                          '        ```js\n'
+                          '        const a = 1;\n'
+                          '          const b = 2;\n'          # 更深的缩进保留相对关系
+                          '        return a + b;\n'
+                          '        ```\n'
+                          '    else:\n'
+                          '        echo 其他\n'
+                          'echo done\n')
+    loop = script.commands[0]
+    blk = loop.body[0].branches[0][1][0]
+    assert isinstance(blk, JsBlock) and blk.lineno == 3
+    assert blk.code == 'const a = 1;\n  const b = 2;\nreturn a + b;'
+    assert loop.body[0].else_body[0].tokens == ['echo', '其他']
+    assert script.commands[1].tokens == ['echo', 'done']
+
+
+def test_fence_blank_lines_crlf_bom_and_tabs():
+    blk = parse_script('\ufeff```js\r\n\tif (1) {\r\n\r\n\t\treturn 2;\r\n\t}\r\n```\r\n').commands[0]
+    assert blk.code == '    if (1) {\n\n        return 2;\n    }'   # Tab 按 4 列展开；空行保留
+    blk = parse_script('loop 2:\n\t```js\n\t\treturn 1;\n\t```\n').commands[0].body[0]
+    assert blk.code == '    return 1;'                      # Tab 缩进的块里：开栏 4 列，内容剩 4 列
+    blk = parse_script('```js\n\nreturn 1\n\n```\n').commands[0]
+    assert blk.code == '\nreturn 1\n'      # 首尾空行也是代码的一部分（JS 不在乎）
+
+
+def test_fence_longer_opening_holds_shorter_fence_line():
+    """开栏 4 个反引号时，内容里单独一行 ``` 不会提前结束（Markdown 同款规则）。"""
+    blk = parse_script('````js\nconst md = `\n```\n`;\n`````\necho ok\n').commands[0]
+    assert blk.code == 'const md = `\n```\n`;'
+    assert blk.end_lineno == 5
+
+
+def test_fence_errors():
+    with pytest.raises(ScriptError, match='第 3 行：```js 围栏块没有结束标记'):
+        parse_script('echo a\necho b\n```js\nreturn 1\n')            # 没有闭栏
+    with pytest.raises(ScriptError, match='没有结束标记'):
+        parse_script('````js\nreturn 1\n```\nreturn 2\n')          # 闭栏反引号太少
+    with pytest.raises(ScriptError, match='不支持的围栏块标记'):
+        parse_script('```python\nprint(1)\n```\n')
+    with pytest.raises(ScriptError, match='不支持的围栏块标记'):
+        parse_script('```js extra\nreturn 1\n```\n')             # 标记后面不能带东西
+    with pytest.raises(ScriptError, match='缺少语言标记'):
+        parse_script('```\nreturn 1\n```\n')
+    with pytest.raises(ScriptError, match='第 2 行：围栏块缺少语言标记'):
+        parse_script('echo a\n```\n')                               # 孤立的闭栏
+    with pytest.raises(ScriptError, match='第 1 行：```js 围栏块里没有代码'):
+        parse_script('```js\n   \n```\n')
+    with pytest.raises(ScriptError, match='必须写在所有命令之前'):
+        parse_script('```js\nreturn 1\n```\n#! --json\n')         # 头行仍须在最前
+
+
+def test_backticks_not_at_line_start_are_plain_tokens():
+    """围栏只认「行首（可带缩进）的反引号」；引号里的 ``` 是普通文本。"""
+    script = parse_script('echo a ``` b\necho "x ``` y"\nfind "#x"\n')
+    assert script.commands[0].tokens == ['echo', 'a', '```', 'b']
+    assert script.commands[1].tokens == ['echo', 'x ``` y']
+    assert script.commands[2].tokens == ['find', '#x']

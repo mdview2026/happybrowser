@@ -35,7 +35,17 @@ class PageDisconnectedError(BaseError):
 
 
 class JavaScriptError(BaseError):
-    """JavaScript 执行出错。"""
+    """JavaScript 执行出错。
+
+    desc：异常描述（含调用栈，可能为空串）；line / column：抛出位置在传入脚本里的
+    行 / 列（1 起，拿不到时为 None）——脚本是函数体时首行就是 function(){ 那一行。
+    """
+
+    def __init__(self, msg, desc='', line=None, column=None):
+        super().__init__(msg)
+        self.desc = desc
+        self.line = line
+        self.column = column
 
 
 class NoRectError(BaseError):
