@@ -14,12 +14,31 @@ tab.ele('#kw')                                   # ? 可省略
 tab.ele('input && type=filter && !id=ad')
 tab.ele('a && href/="/item/\\d+\\.html$"')       # 正则 hybrid 匹配
 tab.ele(Q('a', href__startswith='https://') & ~Q.id('ad'))
+tab.ele('css=div.item > a:first-child')          # 显式 CSS 旁路（组合符/:has/@n 等 DSL 写不出的）
 
 print(explain_loc('a && .btn'))                  # 调试：AST / 执行策略 / 下推 XPath
 ```
 
 纯标签查询走 XPath 直下推，hybrid 查询用安全超集预筛 + 本地 AST 精筛；
 页面级 `DOM.performSearch` 穿 shadow DOM，元素级以 `document.evaluate` 求值。
+
+### 显式 CSS 旁路（`css=`）
+
+DSL 不认 `#a .b` 这种连续简写（要写 `#a && .b`），但组合符、`:has()`、`:nth-child()`
+这类确实是 DSL 表达不了的：需要时用 **`css=<选择器>` 显式前缀**，选择器原样交给浏览器：
+
+```python
+Tab.ele('css=ul#list > li:nth-child(2)')
+tab.ele('#wrap').eles('css=li.row')       # 元素内：this.querySelectorAll（只看子元素）
+sr.ele('css=.inner > button')             # ShadowRoot 内
+tab.ele('@1 >> css=li:nth-child(3)')      # 引用链里也能用
+```
+
+- 执行：页级/ShadowRoot `querySelectorAll`，元素级 `this.querySelectorAll`；
+  只有方向轴（`next('css=…')`）这类必须逐元素判断的地方才回退 `this.matches()`。
+- 与 DSL 一致的局限：**不穿 open shadow**（DSL 也不穿，都要经 `host.shadow_root`）；
+  元素内查找不含元素自身。
+- 非法选择器会得到真实报错（`'div[' is not a valid selector`），**不会**静默降级成文本搜索。
 
 ## 能力总览
 

@@ -18,6 +18,7 @@ https://DrissionPage.cn —— 遵循其许可：仅限个人学习与合法非�
 from dataclasses import dataclass
 from enum import Enum
 from functools import lru_cache
+from json import dumps as _json_dumps
 from re import compile as re_compile, error as re_error, match as re_match
 
 from ..errors import LocatorError
@@ -25,6 +26,7 @@ from ..errors import LocatorError
 __all__ = [
     'AndNode',
     'AttrNode',
+    'CssLoc',
     'NotNode',
     'Op',
     'OrNode',
@@ -453,10 +455,14 @@ def _to_xpath(node, relative):
 
 def to_xpath(node, relative=False):
     """整棵 AST 的预筛 XPath。pure-xpath 查询即最终执行语句；hybrid 查询为候选集预筛。"""
+    if isinstance(node, CssLoc):
+        raise LocatorError('css= 是旁路定位，没有 XPath 形式（直接走 querySelectorAll）')
     return _to_xpath(node, relative)
 
 
 def is_pure_xpath(node):
+    if isinstance(node, CssLoc):
+        return False
     return not has_local(node)
 
 
@@ -873,11 +879,67 @@ def parse_query(text):
     return _Parser(text).parse()
 
 
+# ----------------------------------------------------------------CSS 旁路（显式前缀）----------------------------------------------------------------
+
+_CSS_PREFIX_RE = re_compile(r'^\s*\??\s*css\s*[:=]\s*')
+
+
+class CssLoc:
+    """显式 CSS 旁路定位：定位符以 `css=` / `css:` 开头（如 `css=div.item > a`）。
+
+    为什么不做 CSS→XPath 翻译：两者不是一一对应（`:has`、`:nth-child`、属性选择器、
+    文档序……），硬翻译会悄悄改变语义。这里直接把选择器交给浏览器：
+    页级 `document.querySelectorAll`、元素内 `this.querySelectorAll`，
+    只有「方向轴/局部精筛」这类必须逐元素判断的地方才回退到 `matches()`。
+
+    不影响 DSL 本体：`#a .b`、`div > p` 这类连续简写仍然报错并给 `&&` 提示。
+    """
+
+    __slots__ = ('selector',)
+
+    def __init__(self, selector):
+        selector = selector.strip()
+        if not selector:
+            raise LocatorError('css= 后面要跟 CSS 选择器，例如 css=div.item > a')
+        self.selector = selector
+
+    def match(self, ele):
+        """方向轴/局部精筛：逐元素跑一次 matches()。
+
+        几个身份陷阱：iframe/frame/object 查到即被包装成 Frame（它的 _run_js 作用在
+        frame 的 document 上，`this` 不可匹配），要判的是 <iframe> 元素本身 → 用 frame_ele；
+        ShadowRoot 不是元素，不可能被选择器命中。
+        """
+        if getattr(ele, '_type', None) == 'ShadowRoot' or not hasattr(ele, '_run_js'):
+            return False
+        target = getattr(ele, 'frame_ele', None) or ele
+        try:
+            return bool(target._run_js(f'return !!this.matches({_json_dumps(self.selector)});'))
+        except Exception:      # 元素已从文档脱离等：当作未命中，交给外层重试
+            return False
+
+    def canonical(self):
+        return f'css={self.selector}'
+
+    def __repr__(self):
+        return f'CssLoc({self.selector!r})'
+
+    def __eq__(self, other):
+        return isinstance(other, CssLoc) and other.selector == self.selector
+
+    def __hash__(self):
+        return hash(('CssLoc', self.selector))
+
+
 def parse_loc(loc):
-    """所有查找入口（ele/eles/parent/next/...）的统一定位符解析：`?` 字符串（前缀可省略）或 Q 对象 → AST。"""
+    """所有查找入口（ele/eles/parent/next/...）的统一定位符解析：
+    `?` 字符串（前缀可省略）、`css=<选择器>` 旁路、或 Q 对象 → AST / CssLoc。"""
     if isinstance(loc, Q):
         return loc._ast
     if isinstance(loc, str):
+        m = _CSS_PREFIX_RE.match(loc)
+        if m:
+            return CssLoc(loc[m.end():])
         return parse_query(loc)
     raise LocatorError(f'定位符必须是查询字符串或 Q 对象，而不是 {type(loc).__name__}：{loc!r}')
 
@@ -1068,7 +1130,16 @@ class Q:
 
 
 def explain_loc(loc):
-    """调试工具：打印查询字符串（`?` 可省略）或 Q 对象的标准式、AST、执行策略与 XPath。"""
+    """调试工具：打印查询字符串（`?` 可省略）或 Q 对象的标准式、AST、执行策略与 XPath；
+    `css=` 旁路则打印选择器与执行方式。"""
     if isinstance(loc, Q):
         return loc.explain()
-    return explain_query(parse_loc(loc), loc if isinstance(loc, str) else None)
+    node = parse_loc(loc)
+    if isinstance(node, CssLoc):
+        rows = [('原始输入', loc),
+                ('标准式', node.canonical()),
+                ('执行模式', 'css-bypass（浏览器原生 querySelectorAll）'),
+                ('选择器', node.selector)]
+        width = max([len(k) for k, _ in rows] + [7])   # 与 DSL 版对齐（'执行XPath' 宽度）
+        return '\n'.join(f'{k}{" " * (width - len(k) + 1)}: {v}' for k, v in rows)
+    return explain_query(node, loc if isinstance(loc, str) else None)

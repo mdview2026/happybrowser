@@ -632,3 +632,19 @@ def test_ref_axes(port, server):
     hb(port, 'text', '@1 cousin', expect_fail=True)
     hb(port, 'text', '@1 parent(0)', expect_fail=True)
     hb(port, 'text', '@3 next', expect_fail=True)
+
+
+def test_css_bypass_locator(port, server):
+    """`css=<选择器>` 显式旁路：find/text/attr 直连，DSL 表达不了的组合符也能用。"""
+    hb(port, 'open', server)
+    refs = json.loads(hb(port, 'find', 'css=ul#list > li:nth-child(2)', '--json'))
+    assert len(refs) == 1 and refs[0]['tag'] == 'li' and refs[0]['text'] == '2'
+    assert hb(port, 'text', 'css=div#c2 > h3') == 'Card B'
+    assert hb(port, 'attr', 'css=a.lnk:nth-of-type(2)', 'href').endswith('#b')
+    # 引用链里也能用 css= 子定位符
+    refs = json.loads(hb(port, 'find', '#wrap', '--json'))
+    assert refs[0]['tag'] == 'div'
+    assert hb(port, 'text', '@1 >> css=li.row:nth-child(3)') == '3'
+    # 非法选择器给明确报错，不静默变成「按文本搜」
+    r = hb_raw('--port', port, 'find', 'css=div[')
+    assert r.returncode != 0 and 'not a valid selector' in r.stderr

@@ -4,7 +4,8 @@ https://DrissionPage.cn —— 遵循其许可：仅限个人学习与合法非�
 
 改造点（相对上游）：
 - 查找通道收敛为 query 单通道：页面级 DOM.performSearch（穿 shadow DOM）、元素级
-  Runtime.callFunctionOn + document.evaluate（以 this 为上下文）。ax/any/xpath/css 直通通道删除。
+  Runtime.callFunctionOn + document.evaluate（以 this 为上下文）。ax/any/xpath/css 直通通道删除；
+  唯一例外是显式前缀 `css=<选择器>`（CssLoc 旁路，走浏览器原生 querySelectorAll）。
 - 纯查询（pure-xpath）精确命中，不再本地精筛；hybrid 查询用 to_xpath 预筛（安全超集）
   + ast.match() 精筛，与页面级语义一致。
 - 页面级负 index 简化为全量取回后索引（等价，去掉上游 60 行 performSearch 分页回溯）。
@@ -28,7 +29,7 @@ from .._functions.elements import ElementsList
 from .._functions.files import make_valid_name, get_usable_path
 from .none_element import NoneElement
 from .._core.keys import Keys, input_text_or_keys
-from .._locate.query import Q, parse_loc, to_xpath, is_pure_xpath
+from .._locate.query import Q, CssLoc, parse_loc, to_xpath, is_pure_xpath
 from ..settings import Settings
 from .._core.tools import wait_until
 from .._units.clicker import Clicker
@@ -453,7 +454,10 @@ class Element(object):
 
     def _find_elements(self, locator, timeout, index=1, relative=False, raise_err=None):
         self.owner.wait.doc_loaded()
-        return _find_in_ele(self, parse_loc(locator), index, timeout)
+        node = parse_loc(locator)
+        if isinstance(node, CssLoc):
+            return _find_in_ele_css(self, node.selector, index, timeout)
+        return _find_in_ele(self, node, index, timeout)
 
     # ----------相对/方向查找----------
     def parent(self, level_or_loc=1, index=1, timeout=0):
@@ -801,7 +805,11 @@ class ShadowRoot(object):
 
     def _find_elements(self, locator, timeout, index=1, relative=False, raise_err=None):
         self.owner.wait.doc_loaded()
-        return _find_in_sr(self, parse_loc(locator), index, timeout)
+        node = parse_loc(locator)
+        if isinstance(node, CssLoc):
+            js = f'function(){{return this.querySelectorAll({_js_str(node.selector)});}}'
+            return self._sr_query(js, None, index, timeout)
+        return _find_in_sr(self, node, index, timeout)
 
     def parent(self, level_or_loc=1, index=1, timeout=0):
         return self.parent_ele.parent(level_or_loc, index=index, timeout=timeout)
@@ -885,6 +893,52 @@ def _discard_search_results(page, search_id):
         page._run_cdp('DOM.discardSearchResults', searchId=search_id, _timeout=0, _ignore=True)
 
 
+def _js_str(s):
+    """Python 字符串 → JS 字符串字面量（选择器里可能有引号/反斜杠/Unicode）。"""
+    return dumps(s)
+
+
+def _find_by_css(page, selector, index, timeout):
+    """页级 css= 旁路：在文档对象上 querySelectorAll。
+
+    刻意不走 DOM.performSearch：它的 query 参数在不是合法选择器时会静默回退成
+    「按文本搜」，css=div[ 这种笔误会被当成全文搜索一样命中一堆节点。
+    这里用真 querySelectorAll，非法选择器会抛真实的 SyntaxError（'div[' is not a valid selector）。
+    """
+    js = f'function(){{return this.querySelectorAll({_js_str(selector)});}}'
+
+    def do():
+        oid = getattr(page, '_root_oid', None)
+        if not oid and hasattr(page, '_get_document'):
+            page._get_document()      # 页级首次查找前确保文档对象已解析
+            oid = getattr(page, '_root_oid', None)
+        if not oid:
+            return None
+        eles = _eval_js_nodes(page, oid, js)
+        if not eles:
+            return None
+        return _pick(eles, index) or None
+
+    return wait_for_ele(do, target=page, timeout=timeout, index=index)
+
+
+def _find_in_ele_css(ele, selector, index, timeout):
+    """元素内 css= 旁路：this.querySelectorAll（穿同域 frame 的 contentDocument）。
+
+    querySelectorAll 以元素为根，不会命中元素自身——与 DSL 的 `ele.ele('.cls')`
+    语义一致（都只看子元素）。"""
+    node_txt = 'this.contentDocument' if getattr(ele, 'tag', '') in __FRAME_ELEMENT__ else 'this'
+    js = f'function(){{return {node_txt}.querySelectorAll({_js_str(selector)});}}'
+
+    def do():
+        eles = _eval_js_nodes(ele.owner, ele._obj_id, js)
+        if not eles:
+            return None
+        return _pick(eles, index) or None
+
+    return wait_for_ele(do, target=ele.owner, timeout=timeout, index=index)
+
+
 def _find_by_query(page, ast, index, timeout):
     """页面级 hybrid 查询：XPath 安全超集预筛 + ast.match() 本地精筛。"""
     return wait_for_ele(_do_find_query, target=page, timeout=timeout, index=index,
@@ -950,7 +1004,10 @@ def _eval_js_nodes(owner, obj_id, js):
                          returnByValue=False, awaitPromise=True, userGesture=True, _ignore=True)
     if 'exceptionDetails' in res:
         exc = res.get('exceptionDetails') or {}
-        raise LocatorError(f'查找元素出错：{exc.get("text") or res}')
+        # 优先用 exception.description（真因，如 "'div[' is not a valid selector"），
+        # 只有它缺失时才回退到 exc.text（往往只是一句 "Uncaught"）
+        desc = str((exc.get('exception') or {}).get('description') or exc.get('text') or res)
+        raise LocatorError(f'查找元素出错：{desc.splitlines()[0]}')
     result = res.get('result', {})
     if result.get('subtype') == 'null' or not result.get('objectId'):
         return None

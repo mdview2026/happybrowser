@@ -6,6 +6,7 @@
     hb open www.baidu.com                # 缺协议自动补：裸域名 https，localhost/IP http
     hb find "#kw"                        # DSL 定位（? 可省略），输出 @1/@2… 引用
     hb find ".item" --all               # 返回全部匹配；--index 3 只取第 3 个（-1 末尾）
+    hb find "css=div.item > a"            # 显式 CSS 旁路（组合符/:has/:nth-child 等 DSL 写不出的）
     hb text "@2 >> .price"              # 在第 2 个匹配里继续找（>> 后代，> 直接子元素）
     hb attr "@2 parent" id              # 方向轴：parent / next / prev；next(2)、next(.btn) 也行
     hb click "@1"                        # 按引用点击（也可直接 hb click "#kw"）

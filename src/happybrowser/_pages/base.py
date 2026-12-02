@@ -18,11 +18,12 @@ from urllib.parse import quote
 from ..settings import Settings
 from .._core.messenger import Messenger
 from .._core.tools import normalize_url, wait_until
-from .._elements.element import Element, ShadowRoot, run_js, _find_by_perform_search, _find_by_query
+from .._elements.element import (Element, ShadowRoot, run_js, _find_by_perform_search,
+                                _find_by_query, _find_by_css)
 from .._functions.cookies import CookiesList
 from .._functions.web import NavResult, save_page, location_in_viewport_js
 from .._functions.files import make_valid_name
-from .._locate.query import parse_loc, to_xpath, is_pure_xpath
+from .._locate.query import CssLoc, parse_loc, to_xpath, is_pure_xpath
 from .._units.console import Console
 from .._units.listener import Listener
 from .._units.rect import TabRect
@@ -614,6 +615,8 @@ class PageBase(Messenger):
             return locator
         ast = parse_loc(locator)  # str|Q → AST；非法类型/语法在此抛 LocatorError（含 Did-You-Mean）
         self.wait.doc_loaded()
+        if isinstance(ast, CssLoc):
+            return _find_by_css(self, ast.selector, index, timeout)
         if is_pure_xpath(ast):
             return _find_by_perform_search(self, to_xpath(ast), index, timeout)
         return _find_by_query(self, ast, index, timeout)
