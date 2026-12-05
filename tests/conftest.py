@@ -19,3 +19,9 @@ HTML = """<html><body>
 @pytest.fixture(scope='session')
 def doc():
     return etree.fromstring(HTML, etree.HTMLParser())
+
+
+@pytest.fixture(autouse=True)
+def _isolated_shell_history(tmp_path, monkeypatch):
+    """测试不该写用户真实的 ~/.happybrowser/shell_history。"""
+    monkeypatch.setenv('HB_HISTORY_FILE', str(tmp_path / 'shell_history'))

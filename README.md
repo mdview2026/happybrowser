@@ -73,6 +73,9 @@ hb hl "@1" --color blue             & rem 高亮单个；也可直接 hb hl "#kw
 hb nohl                              & rem 取消本页所有 hb 高亮（给目标则只取消那几条）
 hb explain "a && .btn"               & rem DSL 调试：AST / 执行策略 / 下推 XPath（无需浏览器）
 hb run flow.hb                       & rem 执行 .hb 脚本（单进程）；等价简写 hb flow.hb
+hb shell                             & rem IPython 风格交互 shell：单进程长连接，变量/@n 跨输入保留
+hb stop                              & rem 关闭端口上的浏览器（含以前 --headless 起的无头实例）
+hb pick                              & rem 在浏览器里点一下元素 → 多种定位写法，并存为 @1
 hb -e "find #kw" -e "input @1 'haha'"   & rem 代码直接当参数（AI 常用，不落盘；字符串加引号）
 hb --headless open https://a.com     & rem 无头模式：不占窗口
 hbh open https://a.com               & rem 等价 hb --headless（仓库根 hbh.bat）
@@ -95,6 +98,7 @@ Frame 对象）；在 frame 里找到的引用，后续 text / input / press 照
 ```bat
 hb --headless open https://example.com   & rem 无头运行，不弹窗、不抢焦点
 hb --headless -e "find #kw" -e "input @1 'haha'"
+hb stop                                  & rem 关掉 9222 上的浏览器（含无头实例）
 
 hbh open https://example.com             & rem 仓库根 hbh.bat = hb --headless
 hbh -e "find #kw" -e "input @1 'haha'"
@@ -193,6 +197,72 @@ hb --json -e "open https://example.com" -e "find .lnk"   & rem 每行一条 JSON
 `-c` / `--echo` 对 `-e` 同样有效（`hb -c -e "…"`）；代码本身以 `-` 开头时
 用 `--eval=CODE` 形式。
 
+### `hb pick`：点一下元素，拿到多种定位写法
+
+写定位符最烦的是猜：`#id` 会不会变、文本够不够唯一、该不该用 `--index`。`hb pick`
+让你**在浏览器里直接点**，它把候选定位符按质量列出来，并且每条都拿 hb 自己的 `find`
+复核过（只留真能命中的）：
+
+```bat
+hb pick                & rem 默认最多等 60 秒；Esc 取消
+hb pick --wait 120     & rem 等多一点
+hb pick --json         & rem 结构化输出（AI 友好）
+```
+
+```
+点选模式：请在浏览器里点击目标元素（Esc 取消，最多等 60 秒）…
+点选：button「搜索」  （候选 7 条，复核通过 7 条）
+   1. find '@data-testid="go"'                      [属性/文本] 唯一
+   2. find "button" --index 1                       [序号] 第 1/2 个
+   3. find 'button && @type="submit"'               [type] 唯一
+   4. find "button && .btn" --index 1               [序号] 第 1/2 个（.hb 里写 --index 1）
+   5. find ".btn && .primary"                       [class] 唯一
+   6. find 'button && owntext*="搜索"'                [自身文本] 唯一
+   7. find 'button && text*="搜索"'                   [文本] 唯一
+已把点选的元素存为 @1：click @1 / text @1 / input @1 "…" 直接可用
+```
+
+- 候选来源：`extension/lib/locator.js`——**和录制器同一套算法**（稳定 id/属性/class、
+  文本片段、序号、父级锚点），所以你录制出来的脚本和手点出来的定位符风格一致。
+- 复核：每条候选都真的走一遍 hb 的 `find`，报「唯一 / 第 n/m 个 / 找不到」，
+  `--index` 该写几由它算好；找不到的（×）会标出来，别直接粘。
+- 点中的元素直接成为 `@1`，接着 `click @1` / `text @1` / `input @1 "…"` 就能用。
+- 同款元素会额外给一条 `find … --all`（配合 `loop N:` 批量抓）。
+- 局限：只支持本文档 light DOM 里的元素（shadow DOM 拿不到可靠定位符；iframe 里的元素
+  当前监听不到——先 `find "iframe"` 再操作，或用 `@1 >> …` 链）。
+
+### `hb shell`：IPython 风格交互 shell
+
+逐条 `hb` 调用每次都要起进程、重连浏览器；`hb shell` 在**一次 CDP 连接**里反复执行，
+`let` 变量、`@n` 引用、当前标签页都跨输入保留——像 IPython 之于 Python 脚本：
+
+```
+hb [1]> open example.com
+hb [2]> find "text*=Example"
+hb [3]> text "@1"
+hb [4]> if argc == 0:
+   ...>     echo 没有参数
+   ...>
+```
+
+- 单行命令回车即执行；`if/elif/else/loop/for`（冒号结尾）与 ```js 围栏块进入续行模式
+  （提示符变成 `...>`）：块语句以**空行**结束（同 IPython 惯例，结束前还可以再加 elif/else），
+  围栏块以闭栏行结束；块里嵌套围栏时，围栏内的空行算 JS 原文，不会提前收块。
+- 每条命令报错只打印、不退出 shell；`Ctrl+C` 丢弃正在输入的半个块，丢不了 shell。
+- 元命令：`exit`/`quit`（退出，`Ctrl+D/Z` 同效）、`help`（全部子命令帮助）、
+  `vars`（查看当前 .hb 变量表）、`reconnect`（浏览器重启后重连）、`hist`（历史命令）、
+  `headful`（把无头实例换成本地有头窗口，恢复页面）、`stop`（关掉本端口浏览器并退出）。
+- 默认要「看得见的窗口」：接到的实例若是无头（以前 `hb --headless` 起的），启动时会问
+  `切换成本地有头窗口并恢复页面？[Y/n]`，回车即切；`hb --headless shell` 不问不切，
+  非 TTY（管道）也不问。无头实例想关：`hb stop`（只关该端口，不动别的浏览器）。
+- 行历史：上下键翻历史、跨 session（Windows 用 msvcrt 自绘行编辑，Linux/macOS 走 readline）；
+  `hist` / `hist N` / `hist all` / `hist clear` 查看或清空；落盘 `~/.happybrowser/shell_history`，上限 1000 条。
+- 非 TTY 用法：`hb shell < flow.txt` 也能跑（EOF 时缓冲区里收齐的最后一块照常执行）。
+- 横幅会标「有头/无头」：接到的实例本来是无头的（以前 `hb --headless` 起的）就明说，
+  免得以为「浏览器没打开」；启动时还有一次 [Y/n] 切换询问（上面那条）。
+  切换细节与关闭方式见 [`docs/shell.md`](docs/shell.md) 第 1 节。
+- 完整手册（用法、坑、整段示例会话、故障排查）：[`docs/shell.md`](docs/shell.md)。
+
 - 每行 = 一条子命令（等同在该行前面加 `hb `）；`"…"` / `'…'` 包住含空格的定位符。
 - `#` 在行首是注释；行内注释写成「空格 `#` 空格」，所以 `find #kw` 仍是定位符。
 - 变量：`let 变量 = 值` 定义；命令参数里用 `${变量}` 插值（未定义的 `${x}` 原样保留）。
@@ -263,7 +333,8 @@ uv run pytest          # 全套测试（含真实浏览器集成，自动端口 
 uv run ruff check      # lint（fork 风格基线已配置忽略项）
 ```
 
-状态：M1-M6 全部完成。迁移指南 `docs/migration.md`；设计 `docs/design.md`。
+状态：M1-M6 全部完成。迁移指南 `docs/migration.md`；设计 `docs/design.md`；
+`hb shell` 手册 `docs/shell.md`。
 编辑器：`.hb` 脚本的 Sublime Text 语法高亮见 `editors/sublime/hb.sublime-syntax`
 （复制到 `Packages/User` 目录即生效）。
 

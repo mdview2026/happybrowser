@@ -13,11 +13,15 @@
     hb press "@1" Enter                  # 按键：Enter / Tab / Escape / ArrowDown / ctrl+a …
     hb select "#city" "上海" --by value    # 下拉框选择（默认按选项文本；--by value / --by index）
     hb text "#result"                    # 读文本；attr/html/js/shot 同理
+    hb pick                              # 在浏览器里点元素 → 多种定位写法，并存成 @1
+    hb pick --wait 120                   # 等多一点时间再点（默认 60 秒）
     hb hl / hb hl "@1"                   # 高亮（无参=高亮 find 缓存的所有引用；nohl 取消）
     hb tabs / hb tab <id前缀>            # 标签页列表与切换
     hb explain "a && .btn"               # DSL 调试：AST / 执行策略 / 下推 XPath
     hb run flow.hb                       # 执行 .hb 脚本（等价简写 hb flow.hb）
     hb -e "open https://a.com" -e "find '#q'"   # 代码直接当参数执行（可重复 -e 拼行）
+    hb shell                             # IPython 风格交互 shell：单进程长连接
+    hb stop                              # 关闭端口上的浏览器（含之前 --headless 起的无头实例）
     hb                                   # 不带参数：打印帮助后退出（退出码 0）
 
 脚本模式（hb run / hb xxx.hb / hb -e）：
@@ -34,7 +38,9 @@
 
 会话规则：
 - 默认接管 127.0.0.1:9222 上已在跑的浏览器；端口空着则启动一只（--existing 可禁止启动）。
-  接管语义三原则内建：绝不重启/清空别人的浏览器。
+  接管语义三原则内建：绝不重启/清空别人的浏览器（唯一例外：hb shell 里你显式同意
+  「换成有头窗口」时，会重启这个端口的浏览器）。
+- 想关掉端口上的浏览器（包括以前 --headless 起的无头实例）：hb stop [--port N]。
 - `--headless` 不占窗口：端口空着就在该端口启动无头实例；端口上已有有头实例时
   自动换一个空闲端口启动（并在 state 里记住，后续 --headless 自动复用），绝不重启有头实例。
 - 每条命令是独立进程，通过 ~/.happybrowser/state_{port}.json 共享状态：
@@ -671,14 +677,60 @@ def cmd_nohl(ctx, a):
 
 
 # 不需要浏览器连接的子命令（本地即可执行）
-_NO_BROWSER = {cmd_explain}
+_NO_BROWSER = {cmd_explain}          # 下面 cmd_stop 也加入（它自己按需接管连接）
+
+
+def cmd_stop(ctx, a):
+    """关闭端口上的浏览器（包括以前 --headless / hbh 起的那只无头实例）。
+
+    会自动接管连接（existing_only），只关这一只，不动其他端口/其他浏览器；
+    关完把那端口的状态（无头标记 / 当前标签页 / @n 引用）一并作废。
+    """
+    if not _debug_alive(ctx.port):
+        _out(ctx, {'port': ctx.port, 'stopped': False},
+             f'127.0.0.1:{ctx.port} 上没有运行中的浏览器（无需关闭）')
+        return
+    opts = Options()
+    opts.set_local_port(ctx.port)
+    opts.existing_only = True          # 只接管、不启动：别为了「关」反而起一只
+    try:
+        browser = Browser(opts)
+    except BaseError as e:
+        _fail(f'连接 127.0.0.1:{ctx.port} 失败：{e}')
+    headless = bool(browser.is_headless) or bool(ctx.state.get('headless'))
+    browser_id = browser.id
+    try:
+        browser.quit()
+    except BaseError as e:
+        _fail(f'关闭浏览器失败：{e}')
+    for key in ('headless', 'headless_port', 'browser_id', 'tab_id', 'url', 'refs'):
+        ctx.state.pop(key, None)
+    _save_state(ctx.port, ctx.state)
+    _out(ctx, {'port': ctx.port, 'stopped': True, 'headless': headless,
+               'browser_id': browser_id},
+         f'已关闭 127.0.0.1:{ctx.port} 上的浏览器'
+         f'{"（无头实例）" if headless else ""}；该端口的状态已清空')
 
 
 # ----------------------------------------------------------------脚本（.hb）
 
+def cmd_pick(ctx, a):
+    """点选一个元素 → 打印多种 .hb 定位写法，并存为 @1。"""
+    from .picker import pick      # 惰性导入：picker 要用 cli 里的 find/ref 工具
+    return pick(ctx, getattr(a, 'wait', 60))
+
+
 def cmd_run(ctx, a):
     """占位：run 由 _dispatch 特判（要先读 #! 头行才知道连哪个端口）。"""
     _fail('内部错误：run 应由 _dispatch 直接处理')
+
+
+def cmd_shell(ctx, a):
+    """占位：shell 由 _dispatch 特判（要先建连接再进交互循环）。"""
+    _fail('内部错误：shell 应由 _dispatch 直接处理')
+
+
+_NO_BROWSER.add(cmd_stop)   # stop 自己按需 existing_only 接管，不走默认 _connect（否则会起一只）
 
 
 class _Ctx:
@@ -779,6 +831,64 @@ def _connect(ctx):
     tab_id = ctx.state.get('tab_id')
     ctx.tab = (ctx.browser.get_tab(tab_id) if tab_id and tab_id in ctx.browser.tab_ids
                else ctx.browser.latest_tab)
+
+
+def _switch_headful(ctx):
+    """把端口上的无头实例换成本地有头实例：关闭无头那只 → 有头启动 → 恢复页面。
+
+    返回恢复的标签页数。@n 引用作废（换了浏览器），状态文件里一并清掉。
+    注意：这会重启本端口的浏览器，与「接管语义」相反——只由 hb shell 的
+    「默认要看得见的窗口」流程 / headful 元命令显式调用，别在普通命令里偷偷用。
+    """
+    if ctx.existing:
+        _fail('--existing 模式不会启动新的有头实例（去掉 --existing 再试）')
+    if ctx.browser is None:
+        _fail('当前没有连接浏览器')
+    cur_id = ctx.state.get('tab_id')
+    pages = []
+    try:
+        for tid in ctx.browser.tab_ids:
+            try:
+                url = ctx.browser.get_tab(tid).url
+            except BaseError:
+                continue
+            if not url or url == 'about:blank' or url.startswith('chrome'):
+                continue
+            pages.append((url, tid))
+        if cur_id:   # 当前标签页排第一，切换后默认落在它上面
+            pages.sort(key=lambda item: item[1] != cur_id)
+    except BaseError:
+        pages = []
+    try:
+        ctx.browser.quit()
+    except BaseError as e:
+        _fail(f'关闭无头实例失败：{e}')
+    ctx.browser = None
+    for key in ('headless', 'headless_port', 'browser_id', 'tab_id', 'url', 'refs'):
+        ctx.state.pop(key, None)
+    _save_state(ctx.port, ctx.state)
+    for _ in range(50):                  # Browser.close 是异步的：等端口真的空出来
+        if not _debug_alive(ctx.port):
+            break
+        time.sleep(0.2)
+    ctx.headless = False
+    _connect(ctx)                         # 端口空了 → 有头模式启动（会弹窗）
+    restored = 0
+    for i, (url, _tid) in enumerate(pages[:10]):
+        try:
+            if i == 0:
+                ctx.tab.get(url)
+            else:
+                ctx.browser.new_tab(url)
+            restored += 1
+        except BaseError:
+            continue
+    ctx.state['refs'] = []
+    if restored:
+        ctx.state['tab_id'] = ctx.tab.tab_id
+        ctx.state['url'] = ctx.tab.url
+    _save_state(ctx.port, ctx.state)
+    return restored
 
 
 def _free_port_hint(port, tries=20):
@@ -1256,6 +1366,15 @@ def _build_parser():
 
     sub.add_parser('close', help='关闭当前标签页', parents=[common]).set_defaults(fn=cmd_close)
 
+    sub.add_parser('stop', help='关闭端口上的浏览器（含 --headless 起的无头实例）',
+                   parents=[common]).set_defaults(fn=cmd_stop)
+
+    p = sub.add_parser('pick', help='在浏览器里点选元素：输出多种 .hb 定位写法，并存为 @1',
+                       parents=[common])
+    p.add_argument('--wait', type=float, default=60,
+                   help='等待点选的秒数（默认 60；Esc 取消）')
+    p.set_defaults(fn=cmd_pick)
+
     p = sub.add_parser('run', help='执行 .hb 脚本（单进程跑完，共用一次连接）', parents=[common])
     p.add_argument('file', help='脚本路径；- 表示从 stdin 读')
     p.add_argument('script_args', nargs='*',
@@ -1267,6 +1386,10 @@ def _build_parser():
     p.add_argument('--echo', action='store_true', default=argparse.SUPPRESS,
                    help='逐行回显命令到 stderr')
     p.set_defaults(fn=cmd_run)
+
+    sub.add_parser('shell', help='交互 shell（IPython 风格：单进程长连接，变量/@n 引用跨输入保留；'
+                                '接到的无头实例会问是否换成本地有头窗口）',
+                   parents=[common]).set_defaults(fn=cmd_shell)
 
     ap.hb_subcommands = set(sub.choices)
     return ap
@@ -1298,6 +1421,9 @@ def _dispatch(ap, argv):
         return 0
     if args.fn is cmd_run:
         return _run_script(ap, args, explicit)
+    if args.fn is cmd_shell:
+        from .repl import run_shell
+        return run_shell(ap, args)
     ctx = _new_ctx(args, explicit)
     needs_browser = args.fn not in _NO_BROWSER
     try:

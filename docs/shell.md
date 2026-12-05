@@ -1,0 +1,425 @@
+# `hb shell` 使用手册（IPython 风格交互 shell）
+
+`hb shell` 是 `hb` 的交互模式：**一次 CDP 连接**里反复执行 `.hb` 语句，
+`let` 变量、`@n` 引用、当前标签页都跨输入保留——像 IPython 之于 Python 脚本。
+适合探索式调试、写脚本前先一条条试、演示给同事看。
+
+- 实现：`src/happybrowser/repl.py`（stdlib only，无额外依赖）
+- 语义：与 `.hb` 脚本**完全一致**（同一套解析器、同一个类型系统），只是执行单元由「文件」变成「你敲的一行」
+- 目录：本页；相关 [`../README.md`](../README.md)、[`design.md`](design.md)、[`migration.md`](migration.md)
+
+---
+
+## 1. 启动与退出
+
+```bat
+hb shell                      & rem 默认要「看得见的窗口」：接到的实例若是不是无头就完事
+hb --headless shell           & rem 明确要无头（不弹窗，也不会问）
+hb --port 9333 shell          & rem 指定调试端口
+hb --timeout 5 shell          & rem 查找超时秒数
+hb stop                       & rem 关闭 9222 上的浏览器（含以前 --headless 起的无头实例）
+hb stop --port 9240           & rem 关其他端口的
+hb shell < flow.txt           & rem 非 TTY：管道喂入，EOF 时最后一块照常执行
+```
+
+启动横幅（有头/无头会直接标出来）：
+
+```
+hb shell（happybrowser 0.2.1）：已连接 127.0.0.1:9222
+当前标签页：Example Domain（https://example.com/）
+输入 exit 或 Ctrl+D/Z 退出；help 查看命令；if/loop/for/```js 多行输入，空行结束块。
+hb [1]>
+```
+
+### 1.1 默认有头：接到无头实例时会问一句
+
+如果 9222 上本来是只无头实例（以前 `hb --headless` / `hbh` 起的），启动时会先问：
+
+```
+检测到 127.0.0.1:9222 是无头实例（看不到窗口）。切换成本地有头窗口并恢复页面？[Y/n]
+```
+
+- **直接回车（或 `y`）= 切**：关掉那只无头实例 → 同端口**有头**启动一只（弹窗）→
+  把原来打开的页面（最多 10 个）重新打开、当前标签页排第一。`@n` 引用随之失效，需重新 `find`。
+- 输 `n` = 保持无头（相当于以前的行为），之后随时可用元命令 `headful` 补切。
+- `hb --headless shell` 是明确表态，**不问不切**；管道/非 TTY 也不问（只提醒一行）。
+
+已经在 shell 里了才想起要窗口？不用退出，直接敲元命令：
+
+```
+hb [1]> headful
+已切换为有头窗口（恢复 1 个标签页）；@n 引用已失效，请重新 find
+```
+
+### 1.2 怎么关那只无头实例（普通用户版）
+
+```bat
+hb stop                & rem 关 9222 上的那只（无头/有头都行），并清空该端口状态
+hb stop --port 9240    & rem 关指定端口上的
+```
+
+- 只动**那一个端口**上的浏览器，其他浏览器、其他 hb 实例一概不碰；
+- 端口上本来就没浏览器时只打印一句，退出码 0（不会为了「关」反而起一只）；
+- 关不掉的极端情况（外部进程占着）就用 `taskkill`，或用 shell 里的 `stop` 元命令（关完自动退出 shell）。
+
+关掉后想再有头地重开：
+
+```bat
+hb open https://www.baidu.com   & rem 端口空着 → 有头模式启动，会弹窗
+hb shell                        & rem 这次横幅不再带「无头实例」
+```
+
+不想动那只无头实例也行：换个 fresh 端口 `hb --port 9224 open …` → `hb --port 9224 shell`。
+
+- 提示符 `hb [N]>` 里的 `N` 是**已执行单元序号**（不含空行/报错丢弃的输入）。
+- 退出：`exit`、`quit`、`:q`、`exit()`、`quit()`，或 `Ctrl+D` / `Ctrl+Z`。
+- 上下键翻历史（跨 session）、`hist` 看历史，见第 9 节。
+- 退出**只断开连接、不动浏览器**（与 `hb` 的接管语义一致）。
+
+## 2. 一行 = 一条子命令
+
+shell 里不需要再写 `hb`。所有 `hb` 子命令原样可用（`open` / `find` / `click` / `input` /
+`text` / `attr` / `html` / `press` / `select` / `js` / `shot` / `url` / `tabs` / `tab` /
+`hl` / `nohl` / `pick` / `explain` / `close` / `run`），另有 `.hb` 内建语句
+（`let` / `set` / `sleep` / `echo` / `debug` / `info` / `warn` / `error` / `loglevel` /
+`assert` / `if` / `elif` / `else` / `loop` / `for` / js 围栏块）和 shell 元命令（见第 8 节）。
+
+```
+hb [1]> open example.com
+hb [2]> find "text*=Example"
+hb [3]> text "@1"
+hb [4]> find "a"
+hb [5]> text "@2 >> .price"          # 引用链：@2 里继续找
+hb [6]> click "@1 parent button"
+hb [7]> shot
+```
+
+写法要点（与脚本一致）：
+
+| 情况 | 写法 | 说明 |
+| --- | --- | --- |
+| 含空格的定位符 | `find "a && .lnk"` | `"…"` / `'…'` 包住 |
+| 裸词是变量 | `find p` → 变量 `p` | 未定义直接报错 |
+| 字面量 | `find "p"`、`input @1 "你好"` | 必须加引号 |
+| 含 `: / . # @` 的裸词 | `open https://…`、`find #kw`、`text @1` | 不可能当变量名，自动当字符串 |
+| 行首注释 | `# 说明文字` | 行内注释写「空格 `#` 空格」 |
+
+## 3. 变量与类型
+
+```
+hb [1]> let kw = "你好 世界"
+hb [2]> let n = 3
+hb [3]> let list = ["a", "b"]
+hb [4]> let alias = n                  # 值是变量引用（保留原类型）
+hb [5]> vars
+kw = '你好 世界'
+n = 3
+list = ['a', 'b']
+alias = 3
+argc = 0
+argv = []
+```
+
+- `let`（别名 `set`）只接受**一个**值：数字 `3` / `3.14`、引号字符串、列表 `["a", "b"]`、
+  变量引用（裸标识符）。不做算术，`let m = n + 1` 会报错。
+- 命令参数里用 `${name}` 插值；整体只有 `${n}` 一个 token 时保留类型，否则拼成字符串。
+  未定义的 `${x}` 原样保留。
+- 变量的**消息部分**（`echo` / 日志 / `assert` 的消息）是自由文本，不用加引号，`${}` 照常插值。
+- 类型敏感：`3 == "3"` 为假。
+
+## 4. 引用 `@n`
+
+- `find` 的结果按 `@1/@2…` 编号，存在共享上下文里，**跨输入保留**。
+- `--all` 列全部，`--index N` 只取第 N 个并重编号为 `@1`（负数从末尾算）。
+- 引用按 backendNodeId 复活，**页面跳转后失效**（会明确报错）：重新 `find` 即可。
+- 引用可以继续接链 / 方向轴：`@2 >> .price`（后代）、`@2 > .price`（直接子）、
+  `@2 parent`、`@2 next(.btn)`、`@2 prev`，以及多级 `@2 >> .body > .price`。
+- `@n` 指向 iframe 时，`>>` / `>` 进入那个 frame 的文档里找（同域/跨域都行）。
+
+## 5. 多行输入：缩进块
+
+`if` / `elif` / `else` / `loop` / `for`（**冒号结尾**且同行无内容）进入续行模式，
+提示符变成 `   ...> `；**空行结束块并执行**（IPython 惯例）。
+
+```
+hb [1]> let role = "guest"
+hb [2]> if role == "admin":
+   ...>     warn 管理员登录
+   ...> elif role in ["guest", "tester"]:
+   ...>     info 普通用户
+   ...> else:
+   ...>     error 未知角色
+   ...>
+
+hb [3]> loop 3:
+   ...>     debug 第 ${i} 次轮询
+   ...>     text "@${i} >> .title"
+   ...>
+
+hb [4]> for x in ["苹果", "香蕉"]:
+   ...>     info 处理 ${x}
+   ...>
+
+hb [5]> for i in range(3):
+   ...>     debug 下标 ${i}
+   ...>
+```
+
+- `elif` / `else` 必须在**空行之前**补上（空行一到就执行整个单元）。
+- 冒号后同行有内容 = 单行内联块，**回车即执行**、不进续行：
+  `hb [6]> if role: debug 角色非空`
+- 缩进用空格；Tab 按 4 列算。条件表达式里运算符两侧留空格（`a == "b"`，别写 `a=="b"`）。
+- `loop N:` 的 `${i}` 从 **1** 起；`for i in range(N)` 的 `i` 是 0 起的取值本身。
+  出了块循环变量自动还原（内层循环不污染外层）。
+
+常用运算符（`if` / `elif` / `assert` / `loop` 头共用）：`== != < <= > >=`、
+`in` / `not in`（子串或列表成员）、`and` / `or` / `not`、括号、列表字面量、
+布尔 `true` / `false`（同名变量优先）。
+
+## 6. 多行 JS：js 围栏块
+
+同时含 `'` `"` 或跨行的 JS，用 Markdown 风格围栏，整段**原文**执行——不分词、不插值。
+以闭栏行结束（不需要空行）。
+
+````
+hb [1]> ```js
+   ...> const q = document.querySelector('#kw');
+   ...> q.value = hb.kw;                 // .hb 变量以 hb 对象注入：hb.kw / hb['1'] / hb.argv
+   ...> if (!q.value) throw new Error('没输入');
+   ...> return q.value + ' / ' + document.title;   // return 的值回显
+   ...> ```
+'happybrowser / Example Domain'
+````
+
+- 开栏：缩进 + **三个以上**反引号 + `js`（或 `javascript`）；闭栏：单独一行反引号，
+  数量不少于开栏。JS 里要输出一行 ` ``` ` 就用更长的开栏（`````）。
+- 围栏内 `#` `'` `"` `${}` 全是 JS 原文（`${}` 是 JS 模板串，`.hb` 不插值）；
+  **空行不会提前收块**，管道喂入时也不用担心空行。
+- 围栏块可以放进 `if:` / `loop:` 等缩进块里（缩进随块，内容自动剥掉开栏缩进）；
+  此时闭栏后仍**在块模式**，还要一个空行才执行整个块。
+- 忘了闭栏 / 标记不是 `js` / 块内没代码 → 报错（带行号）。
+- 单行短探针仍是 `js "return document.title"`（引号形式会做 `${}` 插值）。
+
+## 7. 错误、中断与容错
+
+- 每个单元以 `keep_going=True` 执行：**语法错 / 运行错都只打印，shell 继续**。
+  报错带行号；块语句里的行号是单元内的相对行号。
+- `Ctrl+C`：
+  - 在续行中输入 → 打印「（已取消当前输入）」，丢弃这半个单元；
+  - 正在执行 → 只中断当前命令，shell 仍在运行。
+- 断言不成立：打 `[ASSERT]`、记一次失败、继续执行——**不会**退出 shell（也不影响下一次单元）。
+- 日志默认门槛 `info`；`loglevel debug` 打开调试输出。日志都走 stderr，stdout 只留数据。
+
+## 8. 元命令
+
+| 命令 | 作用 |
+| --- | --- |
+| `exit` / `quit` / `:q` / `exit()` / `quit()` | 断开连接退出 |
+| `Ctrl+D` / `Ctrl+Z` | 同上 |
+| `help` / `?` | 打印 `hb` 全部子命令帮助 |
+| `vars` | 查看当前 `.hb` 变量表（含 `argc` / `argv`） |
+| `reconnect` | 浏览器重启过后重连（`@n` 引用会失效，需重新 `find`） |
+| `headful`（别名 `head`） | 把当前无头实例换成本地有头窗口（重启本端口浏览器、恢复页面，`@n` 作废） |
+| `stop` | 关掉本端口的浏览器并退出 shell（别人/别的端口不碰） |
+| `hist` / `hist N` / `hist all` / `hist clear` | 看/清空历史命令（跨 session，见第 9 节） |
+
+元命令只在**顶格**、且**不在续行模式**时生效（续行里的 `exit` 算块内容，与 IPython 一致）。
+
+## 9. 历史记录
+
+**上下键翻历史**，跨 session（关掉 shell 再开，历史还在）：
+
+- Linux/macOS 走标准库 `readline`（另带 `Ctrl+R` 反向搜索）；
+- Windows 的 CPython 没有 `readline` 模块，shell 用 `msvcrt` 自己实现了一套行编辑：
+  方向键 / Home / End / Backspace / Delete / `Ctrl+A/E/U/K/W`，中文按 2 列宽重画；
+- 翻历史前正在敲的那半行会被存住，Down 回到「新输入」时原样还原，不会丢。
+
+历史**一行一条**（不是一整个块一条，与 bash 一致）：`if x:` 翻出来照样进续行模式，
+块里的缩进行也在历史里，能单独翻出来。
+
+```
+hb [7]> hist
+    1  open https://example.com
+    2  find "#kw"
+    3  input @1 "关键词"
+    4  click "button && text*=搜索"
+    5  if 1 == 1:
+    6      echo 相等
+    7  hist
+hb [8]> hist 20          # 只看最近 20 条
+hb [9]> hist all         # 全看（默认只列最近 100 条）
+hb [10]> hist clear      # 清空（内存 + 文件）
+```
+
+- 落盘在 `~/.happybrowser/shell_history`，上限 **1000 条**（超了自动裁掉最旧的）；
+  每敲一行就追写，shell 被强杀也不丢。
+- 环境变量：`HB_HISTORY_FILE=路径` 换历史文件（不同环境分开存），
+  `HB_NO_HISTORY=1` 不落盘（只在内存里，退出即忘）。
+- 管道 / 重定向（非 TTY）不启用行编辑，照旧走 `input()`；`hist` 依然可用。
+- 已知局限：一行超过终端宽度会换行，此时重画只在最后一行生效，超长命令的显示可能有点歪
+  （回车后的执行结果不受影响）。
+
+## 10. 非 TTY 与批量
+
+```bat
+type flow.txt | hb shell
+hb shell < flow.txt
+echo "open example.com" | hb --headless shell
+```
+
+`flow.txt` 里就写第 2～6 节的这些行（块照旧用空行收尾）。EOF 时缓冲区里收齐的最后一块
+会**照常执行**（不需要额外补空行）。批量场景注意：**控制台/管道编码**可能把中文改写成 `??`
+（PowerShell 常见），这是管道编码问题，不是 shell 的 bug——改用 UTF-8 文件重定向最稳。
+
+## 11. 常见坑
+
+1. **裸标识符一律是变量**：`find p` 找的是变量 `p`；字面量要加引号
+   （`find "p"`、`attr @1 "id"`、`input @1 "你好"`、`let t = "你 好"`）。
+   例外：`true` / `false` 是布尔字面量（同名变量优先）。
+2. **`if`/`assert` 里不要混字符串和裸词**：`assert kw in "@1"` 里的 `"@1"` 只是字符串；
+   想比较引用内容就先用 `text "@1"` 读到变量或字面量再比。
+3. **`let` 不做算术**：`let m = n + 1` 报错；需要计算请写 `.hb` 脚本或走 JS 围栏。
+4. **块必须用空行收尾**；忘了空行就会一直等在 `...>`（此时空行或 `Ctrl+C` 脱身）。
+5. **`elif`/`else` 要写在空行前**，空行之后是新单元。
+6. **页面跳转后 `@n` 失效**——重新 `find`；`reconnect` 之后同理。懒得写定位就 `pick` 点一下。
+7. **复杂逻辑别硬塞**：函数、文本处理、数据结构请写 `.hb` 脚本，shell 里用
+   `run lib/login.hb "张三" 3` 调（子脚本变量隔离，通过 `${1}` / `${argc}` / `${argv}` 取参）。
+8. **`--port` / `--timeout` 是启动参数**：给 `hb shell` 本身，不是 shell 里的一条命令。
+
+## 12. 完整示例会话
+
+### 12.1 百度搜索并抓结果
+
+```
+hb [1]> open www.baidu.com
+hb [2]> find "#kw"
+hb [3]> hl
+hb [4]> let kw = "happybrowser"
+hb [5]> input @1 "${kw}"
+hb [6]> press @1 "Enter"
+hb [7]> sleep 2
+hb [8]> find "h3 a" --all
+hb [9]> loop 3:
+   ...>     text "@${i}"
+   ...>
+hb [10]> ```js
+   ...> return [...document.querySelectorAll('h3 a')].map(a => a.textContent.trim()).slice(0, 3);
+   ...> ```
+```
+
+### 12.2 先探后固化
+
+```
+hb [1]> open https://example.com/login
+hb [2]> find "#username"
+hb [3]> attr @1 "placeholder"
+hb [4]> input @1 "tester"
+hb [5]> find "#password"
+hb [6]> input @1 "secret"
+hb [7]> find "button && text*=登录"
+hb [8]> hl
+hb [9]> click "@1"
+hb [10]> url
+```
+
+确认无误后，把这几行（去掉 `hb [n]>` 与 `...>`）粘进 `login.hb`，`hb run login.hb` 即得可复用脚本：
+
+```hb
+open https://example.com/login
+find "#username"
+input @1 "tester"
+find "#password"
+input @1 "secret"
+click "button && text*=登录"
+```
+
+### 12.3 调试分支与断言
+
+```
+hb [1]> let role = "guest"
+hb [2]> if role == "admin":
+   ...>     warn 管理员登录
+   ...> elif role in ["guest", "tester"]:
+   ...>     info 普通用户
+   ...> else:
+   ...>     error 未知角色
+   ...>
+[INFO] 普通用户
+
+hb [3]> assert role in ["admin", "guest", "tester"] 角色取值合法
+hb [4]> loglevel debug
+hb [5]> debug 现在能看到 debug 日志了
+[DEBUG] 现在能看到 debug 日志了
+hb [6]> vars
+```
+
+### 12.4 浏览器重启后恢复
+
+```
+hb [1]> url
+错误：连接 127.0.0.1:9222 失败：…
+hb [2]> reconnect
+已重连 127.0.0.1:9222
+hb [3]> tabs
+hb [4]> tab 3F2A          # 切回目标标签（id 前缀）
+hb [5]> find "#kw"        # @n 全部失效，重新 find
+```
+
+## 13. 与脚本 / 单条命令的关系
+
+| 用法 | 进程 / 连接 | 状态保留 | 适用 |
+| --- | --- | --- | --- |
+| `hb <子命令>` | 每条命令一个进程 | 只靠落盘状态（`~/.happybrowser/state_{port}.json`） | 一次性动作、AI/程序调用 |
+| `hb run x.hb` | 一个进程、一次连接 | 脚本内变量/引用共享，跑完即弃 | 可复用的固定流程、CI |
+| `hb shell` | 一个进程、一次连接，**常驻** | 变量/引用/标签页跨输入保留 | 探索调试、交互演示 |
+
+三者共用同一套解析器与类型系统，**shell 里跑通的单元可以直接搬进 `.hb` 脚本**。
+
+## 14. 点选元素：`pick`（拿多种定位写法）
+
+不想猜定位符时：在 shell 里敲 `pick`，然后用鼠标在浏览器里点目标元素——候选定位符按质量
+列出来，每条都用 hb 自己的 `find` 复核过；点中的元素顺便存成 `@1`：
+
+```
+hb [1]> pick
+点选模式：请在浏览器里点击目标元素（Esc 取消，最多等 60 秒）…
+点选：button「搜索」  （候选 7 条，复核通过 7 条）
+   1. find '@data-testid="go"'                      [属性/文本] 唯一
+   2. find "button" --index 1                       [序号] 第 1/2 个
+   3. find 'button && @type="submit"'               [type] 唯一
+   4. find "button && .btn" --index 1               [序号] 第 1/2 个（.hb 里写 --index 1）
+   5. find ".btn && .primary"                       [class] 唯一
+   6. find 'button && owntext*="搜索"'                [自身文本] 唯一
+   7. find 'button && text*="搜索"'                   [文本] 唯一
+已把点选的元素存为 @1：click @1 / text @1 / input @1 "…" 直接可用
+hb [2]> click @1
+已点击 @1
+```
+
+- 候选来源是 `extension/lib/locator.js`，**与录制器同一套算法**（稳定 id/属性/class、
+  文本片段、序号、父级锚点），所以手点出来的定位符和录制脚本风格一致。
+- 「唯一 / 第 n/m 个」是按 hb 的 `find` 语义**实际跑一遍**得到的结论，`--index` 该写几它算好；
+  标 `×` 的是复核没命中（比如落在 shadow DOM 里），别直接粘。
+- 点中的元素 = `@1`（`hl @1` 可以再确认一次）；页面跳转后失效，重新 `pick`。
+- 点选期间页面跳转（`click` 刚触发跳转就 `pick`、或点选时自己点到了链接）不会卡死：
+  监听会跟着新文档自动补装上，继续点就行；跳转把监听冲掉的瞬间最多有一拍延迟。
+- 同款元素会多给一条 `find … --all` + `loop N:` 的批量写法。
+- 非 TTY / 脚本里也能用：`pick` 会阻塞等人点（`--wait` 秒数），`--json` 出结构化结果。
+  管道/自动化环境里建议直接用 `-e` + 定位符，别依赖人工点。
+- 局限：只支持本文档 light DOM（shadow DOM 里拿不到可靠定位符；iframe 里的元素当前监听不到，
+  先 `find "iframe"` 再操作，或用 `@1 >> …` 链）。无头实例上会提示“看不到窗口”。
+
+## 15. 故障排查
+
+| 现象 | 原因 / 处理 |
+| --- | --- |
+| `连接 127.0.0.1:9222 失败：…` | 端口被占/浏览器异常；换 `--port` 或先 `hb open …`，无头用 `--headless` |
+| 一直停留在 `...>` | 块没写空行、或围栏没闭栏：补空行 / 补 ` ``` ` / `Ctrl+C` |
+| `变量未定义：x（字面字符串请加引号："x"）` | 裸标识符被当变量；字面量加引号 |
+| `引用 @1 已失效（页面大概跳转过），请重新 find` | 重新 `find`；`reconnect` 后同理 |
+| `loglevel 需要级别名：…` | 只能用 `debug` / `info` / `warn` / `error` |
+| 中文变 `??` | 管道编码问题（PowerShell 常见），改用 UTF-8 文件重定向 |
+| 上下键不出历史 | 只在 TTY 下启用行编辑；管道里没有（`hist` 照旧可用）。真控制台还不行就试 `HB_HISTORY_FILE` 指个可写路径 |
+| `pick` 一直等不到点击 | 无头实例看不到窗口 / 点在 iframe 里 / 链接在新标签页里打开了（提示会打出新标签页 id，`hb tab <id>` 切过去再 `pick`）；先切有头（`headful`）再点，或加 `--wait` |
+| `pick` 的候选全标 `×` | 元素在 shadow DOM 里；`pick` 已把它存成 `@1`，直接 `click @1`，或从近的普通祖先定位 |
+| 连上了但**没有浏览器窗口**弹出 | 9222 上本来就是一只无头实例。启动时会问「切换成本地有头窗口？[Y/n]」（回车即切）；非 TTY 不问，用 `headful` 补切或 `hb stop` 关掉 |
