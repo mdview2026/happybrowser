@@ -202,7 +202,9 @@ def parse_loc(loc: str | Q) -> 节点:
 
 - `ele()/eles()/parent()/next()/east()/...` 所有收定位符的入口都走 `parse_loc`。
 - 非法输入（旧语法、CSS 连写、裸中文等）→ `LocatorError`（继承 `ValueError`），带 offset `^` 指针 + Did-You-Mean 改写建议（fork 已实现，原样保留）。
-- 原生 XPath/CSS **不设直通通道**。表达力对照：`css:.a, .b` → `?.a || .b`；`xpath://div/following-sibling::span` → `ele.next('span')`。确有极端需求时用 `run_js` + `document.evaluate`，或后续版本再议（开放问题 §13.4）。
+- 原生 XPath/CSS **不设裸直通通道**（不再有 `css:.a`、`xpath://div` 这种前缀即改语言的旧写法）。表达力对照：`css:.a, .b` → `?.a || .b`；`xpath://div/following-sibling::span` → `ele.next('span')`。
+  **例外是显式 `css=<选择器>` 旁路**（071）：选择器原样交给浏览器——页级/ShadowRoot `querySelectorAll`、元素级 `this.querySelectorAll`、方向轴用 `this.matches()`；不由 DSL 编译、也不影响 DSL 本身（`#a .b` 仍然报错）。
+  为什么不翻译成 XPath：`:has`/`:nth-child`/属性选择器/文档序不是一一对应，硬译会静默改语义。页级刻意**不用** `DOM.performSearch`（它对非法选择器会静默回退成文本搜索）。
 
 ### 6.2 查找执行通道（收敛为一条）
 

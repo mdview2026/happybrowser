@@ -398,3 +398,20 @@ def test_js_block_error_reports_inner_line(capsys, tmp_path):
     # 库的 JavaScriptError 不带位置 / 描述时也兼容（只回显原消息）
     code, _, err_text = run(capsys, '```js\nx\n```\n', tab=_Tab(error=JavaScriptError('SyntaxError: Unexpected token | js: x')))
     assert code == 1 and '第 1 行）：SyntaxError: Unexpected token' in err_text
+
+
+def test_js_block_top_level_await_wrapped_async(capsys):
+    """块里有 await → 包成 async function（否则顶层 await 直接 SyntaxError）。
+
+    包装只加 'async '，首行 prelude 与行数不变 → 报错行号映射不受影响。
+    """
+    tab = _Tab(result='ok')
+    code, out, err = run(capsys, '```js\nconst r = await fetch("/x")\nreturn r.ok\n```\n', tab=tab)
+    assert code == 0, err
+    script, _ = tab.calls[0]
+    assert script == ('async function(){var hb = arguments[0];\n'
+                      'const r = await fetch("/x")\nreturn r.ok\n}')
+    # 没有 await 的块保持普通 function(){}（不白送 microtask）
+    tab2 = _Tab(result='ok')
+    run(capsys, '```js\nreturn 1\n```\n', tab=tab2)
+    assert tab2.calls[0][0].startswith('function(){')

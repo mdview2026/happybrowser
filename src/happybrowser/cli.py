@@ -6,6 +6,7 @@
     hb open www.baidu.com                # 缺协议自动补：裸域名 https，localhost/IP http
     hb find "#kw"                        # DSL 定位（? 可省略），输出 @1/@2… 引用
     hb find ".item" --all               # 返回全部匹配；--index 3 只取第 3 个（-1 末尾）
+    hb find "css=div.item > a"            # 显式 CSS 旁路（组合符/:has/:nth-child 等 DSL 写不出的）
     hb text "@2 >> .price"              # 在第 2 个匹配里继续找（>> 后代，> 直接子元素）
     hb attr "@2 parent" id              # 方向轴：parent / next / prev；next(2)、next(.btn) 也行
     hb click "@1"                        # 按引用点击（也可直接 hb click "#kw"）
@@ -501,6 +502,16 @@ def cmd_js(ctx, a):
 
 _JS_BLOCK_PRELUDE = 'var hb = arguments[0];\n'   # .hb 变量表 → 块内 hb.kw / hb['1'] / hb.argv
 _JS_BLOCK_OFFSET = 1                           # 块内第 k 行 = 包后脚本的第 k+1 行（首行是 prelude）
+_AWAIT_RE = re.compile(r'(?<![\w$.])await\b')   # 关键字 await（排除 obj.await / foo_await）
+
+
+def _needs_async(code):
+    """块里出现 await → 包成 async function。
+
+    保守：任何 await 都包（含嵌套函数里的），对已合法代码无副作用；
+    不包就一直报 ‘await is only valid in async functions’。
+    """
+    return bool(_AWAIT_RE.search(code))
 
 
 def _exec_js_block(ctx, blk, args, env):
@@ -508,12 +519,15 @@ def _exec_js_block(ctx, blk, args, env):
 
     - 自己包成函数体再交给库：绕开 run_js 的 is_js_func 启发式（多行代码常以
       function 开头、以 } 结尾），并让库报的行号与块内行号一一对应。
+    - 块内出现 await → 包成 async function（包装只加 4-9 个字符、不加行，
+      行号映射不变），顶层 await 不再报 SyntaxError。
     - .hb 变量表作为参数传入，块内用 hb.kw、hb['1']、hb.argc、hb.argv 取用。
     - JS 抛异常 → 报「块内第 N 行」（外层再补开栏所在行号）。
     """
     if args.echo:
         print(f'+ {blk.raw}', file=sys.stderr)
-    script = 'function(){' + _JS_BLOCK_PRELUDE + blk.code + '\n}'
+    head = 'async function(){' if _needs_async(blk.code) else 'function(){'
+    script = head + _JS_BLOCK_PRELUDE + blk.code + '\n}'
     try:
         r = ctx.tab.run_js(script, dict(env.variables))
     except JavaScriptError as e:

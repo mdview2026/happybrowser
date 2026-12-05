@@ -102,3 +102,47 @@ class TestValue:
     def test_bare_stops_at_quote_raises(self):
         with pytest.raises(QueryError, match='无法解析的剩余内容'):
             parse_query('href*=a"b')
+
+
+# ---------------------------------------------------------------- css= 显式旁路
+
+class TestCssBypass:
+    """`css=<选择器>` 不进 DSL 解析器，解析结果原样保留选择器（由浏览器 querySelectorAll 执行）。"""
+
+    @pytest.mark.parametrize('src,sel', [
+        ('css=div.item > a', 'div.item > a'),
+        ('css:div > a', 'div > a'),
+        ('  css =  div[data-x="1"]  ', 'div[data-x="1"]'),
+        ('?css=.btn', '.btn'),
+        ('css=li:nth-child(2):not(.x)', 'li:nth-child(2):not(.x)'),
+    ])
+    def test_parse_loc_returns_css(self, src, sel):
+        from happybrowser._locate.query import CssLoc, parse_loc
+        node = parse_loc(src)
+        assert isinstance(node, CssLoc) and node.selector == sel
+        assert repr(node) == f'CssLoc({sel!r})'
+        assert node.canonical() == f'css={sel}'
+
+    def test_empty_selector_raises(self):
+        from happybrowser._locate.query import LocatorError, parse_loc
+        with pytest.raises(LocatorError, match='css= 后面要跟 CSS 选择器'):
+            parse_loc('css=')
+        with pytest.raises(LocatorError, match='css= 后面要跟 CSS 选择器'):
+            parse_loc('css:   ')
+
+    def test_dsl_still_strict(self):
+        """旁路不影响 DSL 本体：连续简写仍然是语法错误（带 && 提示）。"""
+        with pytest.raises(QueryError, match='不支持 CSS 式连续简写'):
+            parse_query('#a .b')
+
+    def test_no_xpath_form(self):
+        from happybrowser._locate.query import CssLoc, LocatorError, is_pure_xpath, to_xpath
+        node = CssLoc('.a')
+        assert is_pure_xpath(node) is False
+        with pytest.raises(LocatorError, match='没有 XPath 形式'):
+            to_xpath(node)
+
+    def test_explain(self):
+        from happybrowser import explain_loc
+        out = explain_loc('css=div.item > a')
+        assert 'css-bypass' in out and 'div.item > a' in out

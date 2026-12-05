@@ -321,3 +321,59 @@ class TestMisc:
         tab.run_js('localStorage.setItem("k", "v");')
         assert tab.local_storage('k') == 'v'
         assert tab.session_storage() == {}
+
+
+class TestCssBypass:
+    """显式 `css=<选择器>` 旁路：选择器原样交给浏览器（querySelectorAll），
+    用来写 DSL 表达不了的东西（组合符、:has、:nth-child、属性选择器…）。"""
+
+    def test_page_level(self, tab):
+        assert tab.ele('css=#title').text == 'Hello hb'
+        assert [e.text for e in tab.eles('css=.lead')] == ['first para', 'second para']
+        assert tab.ele('css=.lead', index=2).text == 'second para'
+        assert tab.ele('css=.lead', index=-1).text == 'second para'
+        assert not tab.ele('css=.lead', index=3, timeout=.3)
+
+    def test_combinators_and_pseudo(self, tab):
+        assert tab.ele('css=div#grid > button:last-child').attr('id') == 'btn-east'
+        assert tab.ele('css=div:has(> button#btn-west)').attr('id') == 'grid'
+        assert tab.ele('css=a[href*="page/1"]').attr('id') == 'a1'
+        assert tab.ele('css=#main > p + p').text == 'second para'
+        assert tab.ele("css=a[href$='/2']").attr('id') == 'a2'
+
+    def test_element_scope(self, tab):
+        grid = tab.ele('#grid')
+        assert [e.attr('id') for e in grid.eles('css=button')] == ['btn-west', 'btn-east']
+        assert grid.ele('css=#btn-east').text == 'E'
+        # 元素内查找只看子元素（与 DSL ele.ele('.cls') 语义一致）
+        assert not grid.ele('css=#title', timeout=.3)
+
+    def test_shadow_root(self, tab):
+        sr = tab.ele('#host').shadow_root
+        assert sr.ele('css=#in-shadow').text == 'shadow btn'
+        assert [e.attr('id') for e in sr.eles('css=.inner > button')] == ['in-shadow']
+
+    def test_relative_axis_uses_matches(self, tab):
+        """方向轴要逐元素判断（fetch 不到候选集）→ 回退到 this.matches()。"""
+        assert tab.ele('css=#grid').next('css=#date-input').attr('id') == 'date-input'
+        assert tab.ele('css=#btn-east').prev('css=button').attr('id') == 'btn-west'
+
+    def test_invalid_selector_raises(self, tab):
+        with pytest.raises(LocatorError, match='not a valid selector|查找元素出错'):
+            tab.ele('css=div[', timeout=.3)
+
+    def test_no_match_gives_none_element(self, tab):
+        r = tab.ele('css=.nope', timeout=.2)
+        assert isinstance(r, NoneElement)
+        assert list(tab.eles('css=.nope', timeout=.2)) == []
+
+    def test_explain_and_canonical(self):
+        from happybrowser import explain_loc
+        out = explain_loc('css=div#grid > button')
+        assert 'css-bypass' in out and 'div#grid > button' in out
+
+    def test_same_origin_frame(self, tab):
+        """iframe 查到即被包装成 Frame：css= 以内层文档为根（this.contentDocument）。"""
+        frm = tab.ele('#frm')
+        assert frm.ele('css=#in-frame').text == 'frame text'
+        assert [e.text for e in frm.eles('css=p')] == ['frame text']

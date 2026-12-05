@@ -337,12 +337,18 @@ def test_ai_studio_listen_steps_pattern(tab):
 
 # ----------------------------------------------------------------旧语法拒绝（迁移文档的承诺）
 
-@pytest.mark.parametrize('old', ['t:input', 'tag:input', 'text:确定', 'css:.btn',
+@pytest.mark.parametrize('old', ['t:input', 'tag:input', 'text:确定',
                                  'xpath://div', 'c:.btn', 'x://div', '@@id=user',
                                  'tag:input@@class=row'])
 def test_old_syntax_rejected_with_tip(tab, old):
     with pytest.raises(LocatorError):
         tab.eles(old, timeout=0)
+
+
+def test_css_prefix_is_valid_locator(tab):
+    """例外：`css=` / `css:` 是显式旁路（选择器原样交给浏览器），不再是待迁移的旧语法。"""
+    r = tab.eles('css:#user', timeout=0)
+    assert len(r) == 1 and r[0].attr('id') == 'user'
 
 
 def test_single_at_prefix_is_valid_dsl(tab):
