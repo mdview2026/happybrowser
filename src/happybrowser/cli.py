@@ -54,6 +54,7 @@
 - 全局 --json 输出结构化结果（AI 友好）；错误走 stderr、退出码 1。
 """
 import argparse
+from hashlib import sha256
 import json
 import re
 import sys
@@ -68,7 +69,8 @@ from ._core.keys import Keys, keys_to_typing, send_key
 from ._core.tools import port_is_using
 from ._elements.element import Element, _get_node_by_backend_id
 from ._elements.none_element import NoneElement
-from .errors import BaseError, JavaScriptError
+from .errors import BaseError, ContextLostError, ElementLostError, JavaScriptError
+from ._functions.snapshot import ACTIONABLE_ROLES
 from .hbscript import (LOG_LEVELS, Assert, For, If, JsBlock, ListLit, Loop, ScriptError,
                        eval_expr, interpolate, parse_let, parse_script, value_of)
 
@@ -79,20 +81,100 @@ _TEXT_SNIPPET = 60       # 列表输出的文本截断长度
 
 # ----------------------------------------------------------------状态文件
 
-def _state_file(port):
-    return STATE_DIR / f'state_{port}.json'
+def _state_file(port, task=None):
+    if task is None:
+        return STATE_DIR / f'state_{port}.json'
+    digest = sha256(task.encode('utf-8')).hexdigest()[:16]
+    return STATE_DIR / f'state_{port}_task_{digest}.json'
 
 
-def _load_state(port):
+def _registry_file(port):
+    return STATE_DIR / f'tasks_{port}.json'
+
+
+def _load_state(port, task=None):
     try:
-        return json.loads(_state_file(port).read_text(encoding='utf-8'))
+        return json.loads(_state_file(port, task).read_text(encoding='utf-8'))
     except Exception:
         return {}
 
 
-def _save_state(port, state):
+def _save_state(port, state, task=None):
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-    _state_file(port).write_text(json.dumps(state, ensure_ascii=False), encoding='utf-8')
+    _state_file(port, task).write_text(json.dumps(state, ensure_ascii=False), encoding='utf-8')
+
+
+def _load_registry(port):
+    try:
+        data = json.loads(_registry_file(port).read_text(encoding='utf-8'))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_registry(port, registry):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    _registry_file(port).write_text(json.dumps(registry, ensure_ascii=False), encoding='utf-8')
+
+
+def _task_name(name):
+    name = str(name).strip() if name is not None else ''
+    if not name or len(name) > 100:
+        _fail('任务空间名需要 1～100 个字符（含空格时请使用引号）')
+    return name
+
+
+def _ensure_task(ctx):
+    """登记任务并补默认字段；--task 只选择，不修改全局 current。"""
+    if not ctx.task:
+        return
+    ctx.task = _task_name(ctx.task)
+    now = time.time()
+    ctx.state.setdefault('status', 'active')
+    ctx.state.setdefault('pages', {})
+    ctx.state.setdefault('next_page', 1)
+    ctx.state.setdefault('created_at', now)
+    registry = _load_registry(ctx.port)
+    tasks = registry.setdefault('tasks', {})
+    entry = tasks.setdefault(ctx.task, {'created_at': ctx.state['created_at']})
+    entry['status'] = ctx.state['status']
+    _save_registry(ctx.port, registry)
+
+
+def _save_ctx(ctx):
+    """保存当前默认会话或命名任务；任务注册表只存轻量元数据。"""
+    if not ctx.task:
+        _save_state(ctx.port, ctx.state)
+        return
+    _ensure_task(ctx)
+    ctx.state['updated_at'] = time.time()
+    _save_state(ctx.port, ctx.state, ctx.task)
+    registry = _load_registry(ctx.port)
+    entry = registry.setdefault('tasks', {}).setdefault(
+        ctx.task, {'created_at': ctx.state.get('created_at', time.time())})
+    entry.update(status=ctx.state.get('status', 'active'), updated_at=ctx.state['updated_at'],
+                 pages=len(ctx.state.get('pages') or {}))
+    _save_registry(ctx.port, registry)
+
+
+def _load_ctx_state(ctx, port=None):
+    """headless 自动换端口时仍留在同一任务空间。"""
+    if port is not None:
+        ctx.port = port
+    ctx.state = _load_state(ctx.port, ctx.task) if ctx.task else _load_state(ctx.port)
+    _ensure_task(ctx)
+
+
+def _reset_named_task_pages(port):
+    """浏览器重启后，所有任务的 target id、pN 和 @n 都不能继续沿用。"""
+    registry = _load_registry(port)
+    for name in (registry.get('tasks') or {}):
+        state = _load_state(port, name)
+        for key in ('browser_id', 'tab_id', 'url', 'refs', 'pages', 'headless_port'):
+            state.pop(key, None)
+        state['headless'] = False
+        state['next_page'] = 1
+        _save_state(port, state, name)
 
 
 # ----------------------------------------------------------------输出
@@ -172,6 +254,15 @@ def _ele_brief(ele):
             'text': text[:_TEXT_SNIPPET] + ('…' if len(text) > _TEXT_SNIPPET else '')}
 
 
+def _snapshot_brief(ele):
+    """快照引用摘要：走 JS 读 id，避开同域 Frame 独立 session 的 nodeId 转换问题。"""
+    if getattr(ele, '_type', None) == 'Frame':
+        ele = ele.frame_ele
+    text = (ele.text or '').replace('\n', ' ').strip()
+    return {'tag': ele.tag, 'id': ele.run_js('return this.id || null;'),
+            'text': text[:_TEXT_SNIPPET] + ('…' if len(text) > _TEXT_SNIPPET else '')}
+
+
 def _ref_owners(ele):
     """元素所在的 iframe 链：由外到内各层宿主元素的 backendNodeId（顶层元素为 []）。
 
@@ -192,7 +283,7 @@ def _save_refs(ctx, eles):
     ctx.state['url'] = ctx.tab.url
     ctx.state['refs'] = [{'backend_id': e._backend_id, 'owners': _ref_owners(e), **_ele_brief(e)}
                         for e in eles[:_MAX_REFS]]
-    _save_state(ctx.port, ctx.state)
+    _save_ctx(ctx)
 
 
 def _revive_ref(ctx, target):
@@ -409,44 +500,307 @@ def _resolve(ctx, target, method):
 
 # ----------------------------------------------------------------子命令
 
+def _page_label(ctx, tab_id):
+    for label, owned_id in (ctx.state.get('pages') or {}).items():
+        if owned_id == tab_id:
+            return label
+    return None
+
+
+def _register_page(ctx, tab):
+    """把新建/adopt 的页面纳入当前任务，分配永不复用的 pN。"""
+    if not ctx.task:
+        return None
+    existing = _page_label(ctx, tab.tab_id)
+    if existing:
+        return existing
+    pages = ctx.state.setdefault('pages', {})
+    number = ctx.state.get('next_page', 1)
+    while f'p{number}' in pages:
+        number += 1
+    label = f'p{number}'
+    pages[label] = tab.tab_id
+    ctx.state['next_page'] = number + 1
+    return label
+
+
+def _forget_page(ctx, tab_id):
+    label = _page_label(ctx, tab_id)
+    if label:
+        ctx.state.get('pages', {}).pop(label, None)
+    return label
+
+
+def _resolve_page(ctx, target):
+    """pN 只查当前任务拥有的页面；完整/前缀 target id 查浏览器全部标签。"""
+    if target and re.fullmatch(r'p\d+', target.lower()):
+        if not ctx.task:
+            _fail('pN 页面别名只在命名任务空间中可用（先用 --task NAME 或 task use NAME）')
+        label = target.lower()
+        tab_id = (ctx.state.get('pages') or {}).get(label)
+        if not tab_id or tab_id not in ctx.browser.tab_ids:
+            _fail(f'当前任务没有有效页面 {label}（pages 查看任务页面）')
+        return ctx.browser.get_tab(tab_id), label
+    ids = [t for t in ctx.browser.tab_ids if t.startswith(target)] if target else []
+    if len(ids) != 1:
+        _fail(f'id 前缀 {target!r} 匹配到 {len(ids)} 个标签页，请加长前缀（tabs 查看）')
+    tab_id = ids[0]
+    return ctx.browser.get_tab(tab_id), _page_label(ctx, tab_id)
+
+
+def _select_owned_or_none(ctx):
+    """release/close/finish 后选择下一个任务页面；没有就明确保持 None。"""
+    if not ctx.task:
+        return
+    for label, tab_id in sorted((ctx.state.get('pages') or {}).items(),
+                                key=lambda item: int(item[0][1:])):
+        if tab_id in ctx.browser.tab_ids:
+            ctx.tab = ctx.browser.get_tab(tab_id)
+            ctx.state['tab_id'] = tab_id
+            return
+    ctx.tab = None
+    ctx.state['tab_id'] = None
+
+
 def cmd_open(ctx, a):
-    tab = ctx.browser.new_tab(a.url) if a.new else ctx.tab
-    if not a.new:
+    # 命名任务的第一次 open 自动新建；也不会在 unowned 的当前用户标签里导航。
+    owned = ctx.tab is not None and _page_label(ctx, ctx.tab.tab_id)
+    create = a.new or ctx.tab is None or (ctx.task and not owned)
+    tab = ctx.browser.new_tab(a.url) if create else ctx.tab
+    if not create:
         tab.get(a.url)
     ctx.tab = tab
     ctx.state['tab_id'] = tab.tab_id
     ctx.state['refs'] = []
-    _save_state(ctx.port, ctx.state)
-    _out(ctx, {'tab_id': tab.tab_id, 'url': tab.url, 'title': tab.title},
-         f'{tab.tab_id}  {tab.title}\n{tab.url}')
+    page = _register_page(ctx, tab)
+    _save_ctx(ctx)
+    _out(ctx, {'task': ctx.task, 'page': page, 'tab_id': tab.tab_id, 'url': tab.url, 'title': tab.title},
+         f"{page + '  ' if page else ''}{tab.tab_id}  {tab.title}\n{tab.url}")
 
 
 def cmd_tabs(ctx, a):
     tabs = []
     for tid in ctx.browser.tab_ids:
         t = ctx.browser.get_tab(tid)
-        tabs.append({'tab_id': tid, 'title': t.title, 'url': t.url})
+        row = {'tab_id': tid, 'title': t.title, 'url': t.url}
+        if ctx.task:
+            row['page'] = _page_label(ctx, tid)
+            row['owned'] = bool(row['page'])
+        tabs.append(row)
     cur = ctx.state.get('tab_id')
     if ctx.json:
         _out(ctx, tabs, '')
         return
     for t in tabs:
         mark = '*' if t['tab_id'] == cur else ' '
-        print(f"{mark} {t['tab_id'][:12]}  {t['title'][:30]:<30}  {t['url'][:70]}")
+        page = f"{t['page']:<4}" if ctx.task and t.get('page') else ('     ' if ctx.task else '')
+        print(f"{mark} {page}{t['tab_id'][:12]}  {t['title'][:30]:<30}  {t['url'][:70]}")
+
+
+def cmd_pages(ctx, a):
+    if not ctx.task:
+        _fail('pages 只列命名任务拥有的页面；tabs 可查看浏览器全部标签')
+    ids = set(ctx.browser.tab_ids)
+    pages = ctx.state.get('pages') or {}
+    stale = [label for label, tab_id in pages.items() if tab_id not in ids]
+    for label in stale:
+        pages.pop(label, None)
+    if stale:
+        if ctx.state.get('tab_id') not in ids:
+            ctx.state['tab_id'] = None
+            ctx.tab = None
+        _save_ctx(ctx)
+    rows = []
+    for label, tab_id in sorted(pages.items(), key=lambda item: int(item[0][1:])):
+        tab = ctx.browser.get_tab(tab_id)
+        rows.append({'page': label, 'tab_id': tab_id, 'title': tab.title, 'url': tab.url,
+                     'current': tab_id == ctx.state.get('tab_id')})
+    _out(ctx, rows, '') if ctx.json else None
+    if not ctx.json:
+        if not rows:
+            print(f'任务 {ctx.task!r} 还没有页面（open 新建，或 adopt 接管）')
+        for row in rows:
+            mark = '*' if row['current'] else ' '
+            print(f"{mark} {row['page']:<4} {row['tab_id'][:12]}  {row['title'][:30]:<30}  {row['url'][:70]}")
 
 
 def cmd_tab(ctx, a):
-    ids = [t for t in ctx.browser.tab_ids if t.startswith(a.id)]
-    if len(ids) != 1:
-        _fail(f'id 前缀 {a.id!r} 匹配到 {len(ids)} 个标签页，请加长前缀（hb tabs 查看）')
-    tab = ctx.browser.get_tab(ids[0])
+    tab, page = _resolve_page(ctx, a.id)
     tab.activate()
     ctx.tab = tab
-    ctx.state['tab_id'] = ids[0]
+    ctx.state['tab_id'] = tab.tab_id
     ctx.state['refs'] = []
-    _save_state(ctx.port, ctx.state)
-    _out(ctx, {'tab_id': ids[0], 'url': tab.url, 'title': tab.title},
-         f'{ids[0]}  {tab.title}\n{tab.url}')
+    _save_ctx(ctx)
+    _out(ctx, {'task': ctx.task, 'page': page, 'tab_id': tab.tab_id, 'url': tab.url, 'title': tab.title},
+         f"{page + '  ' if page else ''}{tab.tab_id}  {tab.title}\n{tab.url}")
+
+
+def cmd_adopt(ctx, a):
+    if not ctx.task:
+        _fail('adopt 需要命名任务空间（--task NAME 或 task use NAME）')
+    if a.id:
+        tab, _ = _resolve_page(ctx, a.id)
+    else:
+        tab = ctx.tab or ctx.browser.latest_tab
+    page = _register_page(ctx, tab)
+    tab.activate()
+    ctx.tab = tab
+    ctx.state.update(tab_id=tab.tab_id, refs=[])
+    _save_ctx(ctx)
+    _out(ctx, {'task': ctx.task, 'page': page, 'tab_id': tab.tab_id,
+               'url': tab.url, 'title': tab.title},
+         f'已把 {tab.tab_id} 接管为 {page}\n{tab.title}\n{tab.url}')
+
+
+def cmd_release(ctx, a):
+    if not ctx.task:
+        _fail('release 需要命名任务空间')
+    target = a.id or ctx.state.get('tab_id')
+    if not target:
+        _fail('当前任务没有可释放的页面')
+    tab, page = _resolve_page(ctx, target)
+    if not page:
+        _fail('只能 release 当前任务拥有的页面（adopt/open 进来的页面）')
+    _forget_page(ctx, tab.tab_id)
+    if ctx.state.get('tab_id') == tab.tab_id:
+        ctx.state['refs'] = []
+        _select_owned_or_none(ctx)
+    _save_ctx(ctx)
+    _out(ctx, {'task': ctx.task, 'released': page, 'tab_id': tab.tab_id, 'closed': False},
+         f'已释放 {page}（{tab.tab_id}）；页面保留给用户，未关闭')
+
+
+def _switch_task(ctx, name):
+    ctx.task = _task_name(name)
+    _load_ctx_state(ctx)
+    _ensure_task(ctx)
+    registry = _load_registry(ctx.port)
+    registry['current'] = ctx.task
+    _save_registry(ctx.port, registry)
+    _save_ctx(ctx)
+    if ctx.browser is not None:
+        tab_id = ctx.state.get('tab_id')
+        ctx.tab = ctx.browser.get_tab(tab_id) if tab_id and tab_id in ctx.browser.tab_ids else None
+
+
+def cmd_task(ctx, a):
+    registry = _load_registry(ctx.port)
+    if a.action == 'use':
+        _switch_task(ctx, a.name)
+        _out(ctx, {'task': ctx.task, 'status': ctx.state.get('status', 'active'),
+                   'pages': list((ctx.state.get('pages') or {}).keys())},
+             f'已切换到任务空间 {ctx.task!r}')
+        return
+    if a.action == 'default':
+        registry['current'] = None
+        _save_registry(ctx.port, registry)
+        ctx.task = None
+        ctx.state = _load_state(ctx.port)
+        if ctx.browser is not None:
+            ctx.tab = ctx.browser.latest_tab
+        _out(ctx, {'task': None}, '已切回默认（非任务空间）会话')
+        return
+    if a.action == 'show':
+        _out(ctx, {'task': ctx.task, 'status': ctx.state.get('status') if ctx.task else None,
+                   'pages': list((ctx.state.get('pages') or {}).keys()),
+                   'current_tab': ctx.state.get('tab_id')},
+             (f"任务：{ctx.task}\n状态：{ctx.state.get('status', 'active')}\n"
+              f"页面：{', '.join((ctx.state.get('pages') or {}).keys()) or '（无）'}")
+             if ctx.task else '当前是默认（非任务空间）会话')
+        return
+    rows = []
+    for name, entry in (registry.get('tasks') or {}).items():
+        state = _load_state(ctx.port, name)
+        rows.append({'task': name, 'status': state.get('status', entry.get('status', 'active')),
+                     'pages': list((state.get('pages') or {}).keys()),
+                     'current': name == registry.get('current')})
+    if ctx.json:
+        _out(ctx, rows, '')
+        return
+    if not rows:
+        print('还没有任务空间（task use NAME 创建并切换）')
+    for row in rows:
+        mark = '*' if row['current'] else ' '
+        print(f"{mark} {row['task']:<24} {row['status']:<8} "
+              f"pages={','.join(row['pages']) or '-'}")
+
+
+def cmd_handoff(ctx, a):
+    if not ctx.task:
+        _fail('handoff 需要命名任务空间')
+    if ctx.tab is not None:
+        ctx.tab.activate()
+    ctx.state.update(status='handoff', handoff_at=time.time(), handoff_message=a.message or '')
+    _save_ctx(ctx)
+    _out(ctx, {'task': ctx.task, 'status': 'handoff', 'page': _page_label(ctx, ctx.state.get('tab_id')),
+               'message': a.message or ''},
+         f'已把任务 {ctx.task!r} 交给人操作；恢复前需 takeover')
+
+
+def cmd_takeover(ctx, a):
+    if not ctx.task:
+        _fail('takeover 需要命名任务空间')
+    ctx.state['status'] = 'active'
+    ctx.state.pop('handoff_at', None)
+    ctx.state.pop('handoff_message', None)
+    _save_ctx(ctx)
+    _out(ctx, {'task': ctx.task, 'status': 'active'}, f'已取回任务 {ctx.task!r} 的控制权')
+
+
+def cmd_finish(ctx, a):
+    if not ctx.task:
+        _fail('finish 只结束命名任务空间；默认会话直接退出即可')
+    name = ctx.task
+    pages = dict(ctx.state.get('pages') or {})
+    valid_ids = set(ctx.browser.tab_ids)
+    pages = {label: tab_id for label, tab_id in pages.items() if tab_id in valid_ids}
+    keep_ids = set()
+    if a.keep_all:
+        keep_ids = set(pages.values())
+    for target in a.keep or []:
+        tab, page = _resolve_page(ctx, target)
+        if not page or tab.tab_id not in pages.values():
+            _fail(f'--keep 只能保留当前任务页面：{target!r}')
+        keep_ids.add(tab.tab_id)
+
+    closed, kept = [], []
+    for label, tab_id in sorted(pages.items(), key=lambda item: int(item[0][1:])):
+        if tab_id in keep_ids:
+            kept.append({'page': label, 'tab_id': tab_id})
+            continue
+        if len(ctx.browser.tab_ids) <= 1:
+            # Browser.close_tabs 的既有保护：最后一个标签会退出浏览器。finish 明确不这么做。
+            kept.append({'page': label, 'tab_id': tab_id, 'reason': 'last_tab'})
+            continue
+        ctx.browser.get_tab(tab_id).close()
+        closed.append({'page': label, 'tab_id': tab_id})
+    registry = _load_registry(ctx.port)
+    (registry.get('tasks') or {}).pop(name, None)
+    if registry.get('current') == name:
+        registry['current'] = None
+    _save_registry(ctx.port, registry)
+    _state_file(ctx.port, name).unlink(missing_ok=True)
+    ctx.task = None
+    ctx.state = _load_state(ctx.port)
+    if ctx.browser.tab_ids:
+        ctx.tab = ctx.browser.latest_tab
+        ctx.state.update(tab_id=ctx.tab.tab_id, refs=[])
+        _save_ctx(ctx)
+    else:
+        ctx.tab = None
+    _out(ctx, {'task': name, 'finished': True, 'closed': closed, 'kept': kept},
+         f'已结束任务 {name!r}；关闭 {len(closed)} 页，保留 {len(kept)} 页（均已交还用户）')
+
+
+def _check_command(ctx, fn):
+    """任务约束在单命令与 shell/脚本分发层共同执行。"""
+    handoff_allowed = {cmd_task, cmd_tabs, cmd_pages, cmd_handoff, cmd_takeover,
+                       cmd_release, cmd_finish, cmd_stop, cmd_help, cmd_explain}
+    if ctx.task and ctx.state.get('status') == 'handoff' and fn not in handoff_allowed:
+        _fail(f'任务 {ctx.task!r} 已 handoff 给人操作；请先 takeover')
+    no_tab_allowed = handoff_allowed | {cmd_open, cmd_adopt}
+    if ctx.task and ctx.tab is None and fn not in no_tab_allowed:
+        _fail(f'任务 {ctx.task!r} 当前没有页面；先 open 新建，或 adopt 接管已有标签')
 
 
 def cmd_find(ctx, a):
@@ -477,9 +831,60 @@ def cmd_find(ctx, a):
             print('（仅显示前 10 条，--all 看全部）')
 
 
+def _collect_popups(ctx, before, timeout):
+    """动作后收集新 page target；任务空间内自动登记为 pN，但不擅自切页。"""
+    deadline = time.monotonic() + max(0, timeout)
+    new_ids = []
+    while True:
+        new_ids = [tid for tid in ctx.browser.tab_ids if tid not in before]
+        if new_ids or time.monotonic() >= deadline:
+            break
+        time.sleep(.05)
+    rows = []
+    for tab_id in new_ids:
+        try:
+            tab = ctx.browser.get_tab(tab_id)
+            page = _register_page(ctx, tab)
+            rows.append({'page': page, 'tab_id': tab_id, 'url': tab.url, 'title': tab.title})
+        except BaseError:
+            rows.append({'page': None, 'tab_id': tab_id})
+    return rows
+
+
 def cmd_click(ctx, a):
+    before = set(ctx.browser.tab_ids)
     _resolve(ctx, a.target, 'click').click()
-    _out(ctx, {'clicked': a.target}, f'已点击 {a.target}')
+    popups = _collect_popups(ctx, before, ctx.timeout if a.wait_popup else .15)
+    if a.wait_popup and not popups:
+        _fail(f'点击后没有出现新标签页（timeout={ctx.timeout}s）')
+    dialog = None
+    if ctx.tab.states.has_alert:
+        alert = ctx.tab._alert
+        dialog = {'type': alert.type, 'message': alert.text, 'default': alert.defaultPrompt}
+    if popups:
+        _save_ctx(ctx)
+    result = {'clicked': a.target, 'tab_id': ctx.tab.tab_id, 'url': ctx.tab.url,
+              'popups': popups, 'dialog': dialog}
+    lines = [f'已点击 {a.target}']
+    lines += [f"新标签页：{p.get('page') or '-'}  {p['tab_id']}  {p.get('url', '')}" for p in popups]
+    if dialog:
+        lines.append(f"对话框：{dialog['type']}  {dialog['message']}（用 dialog --accept/--dismiss 处理）")
+    _out(ctx, result, '\n'.join(lines))
+
+
+def cmd_download(ctx, a):
+    ele = _resolve(ctx, a.target, 'download')
+    mission = ele.click.to_download(save_path=a.path, rename=a.rename, suffix=a.suffix,
+                                    new_tab=a.new_tab, by_js=a.by_js, timeout=ctx.timeout,
+                                    file_exists=a.file_exists)
+    if not mission:
+        _fail(f'点击后没有捕获到下载（timeout={ctx.timeout}s）')
+    path = mission.wait(show=False, timeout=ctx.timeout)
+    if not path and mission.state not in ('skipped', 'skip'):
+        _fail(f'下载未完成：state={mission.state}（timeout={ctx.timeout}s）')
+    _out(ctx, {'id': mission.id, 'name': mission.name, 'state': mission.state,
+               'path': str(path) if path else None, 'url': mission.url, 'tab_id': mission.tab_id},
+         f'下载{mission.state}：{path or mission.name or mission.url}')
 
 
 def cmd_input(ctx, a):
@@ -547,6 +952,197 @@ def cmd_attr(ctx, a):
 def cmd_html(ctx, a):
     html = _resolve(ctx, a.target, 'html').html
     _out(ctx, {'html': html}, html)
+
+
+def cmd_snapshot(ctx, a):
+    """无障碍语义快照；可操作节点接入与 find 相同的 @n 引用缓存。"""
+    page, target = ctx.tab, None
+    if a.target:
+        target = _resolve(ctx, a.target, 'snapshot')
+        if getattr(target, '_type', None) != 'Frame' and target.tag in _FRAME_TAGS:
+            target = _as_frame(target)         # @n 复活默认是宿主 Element，这里转成 Frame
+        if getattr(target, '_type', None) == 'Frame':
+            page, target = target, None       # 目标是 Frame：读取 frame 的整个文档
+        else:
+            page = target.owner               # 子树可能位于同域/跨域 Frame
+    try:
+        result = page.snapshot(target=target, full=a.full, max_nodes=a.max)
+    except (BaseError, ValueError) as e:
+        _fail(f'获取语义快照失败：{e}')
+
+    # AX 的 StaticText 常对应文本节点，因此只给明确可操作的 Element 角色分配引用。
+    pairs = []
+    for node in result['nodes']:
+        backend_id = node.get('backend_id')
+        if node.get('role') not in ACTIONABLE_ROLES or backend_id is None:
+            continue
+        try:
+            ele = Element(page, backend_id=backend_id)
+            if not ele.tag or ele.tag.startswith('#'):
+                continue
+            if node['role'] == 'link':
+                node['href'] = ele.run_js('return this.getAttribute("href");')
+            pairs.append((node, _as_frame(ele)))
+        except BaseError:
+            continue                         # 快照期间节点消失：保留文字，但不发失效引用
+
+    # AX 树是一瞬间的视图，生成摘要时节点可能已消失；逐条跳过失效节点，不能让
+    # 一个消失的按钮拖垮整份快照（普通 find 的 _save_refs 则保留原有严格语义）。
+    ref_rows, valid_pairs = [], []
+    for node, ele in pairs:
+        try:
+            row = {'backend_id': ele._backend_id, 'owners': _ref_owners(ele), **_snapshot_brief(ele)}
+        except BaseError:
+            continue
+        ref_rows.append(row)
+        valid_pairs.append((node, ele))
+        if len(ref_rows) >= _MAX_REFS:
+            break
+    ctx.state['tab_id'] = ctx.tab.tab_id
+    ctx.state['url'] = ctx.tab.url
+    ctx.state['refs'] = ref_rows
+    _save_ctx(ctx)
+    for i, (node, _) in enumerate(valid_pairs, 1):
+        node['ref'] = f'@{i}'
+    result.update({'tab_id': ctx.tab.tab_id, 'url': ctx.tab.url, 'title': ctx.tab.title,
+                   'refs': len(ref_rows)})
+    if ctx.json:
+        _out(ctx, result, '')
+        return
+
+    lines = []
+    for node in result['nodes']:
+        role = node.get('role') or 'unknown'
+        name = node.get('name')
+        text = json.dumps(str(name), ensure_ascii=False) if name not in (None, '') else ''
+        ref = node.get('ref', '')
+        extras = []
+        if node.get('value') not in (None, ''):
+            extras.append('value=' + json.dumps(str(node['value']), ensure_ascii=False))
+        if node.get('href') is not None:
+            extras.append('href=' + json.dumps(str(node['href']), ensure_ascii=False))
+        props = node.get('properties') or {}
+        for key in ('checked', 'selected', 'expanded', 'pressed', 'focused', 'disabled',
+                    'required', 'readonly', 'level', 'valuemin', 'valuemax'):
+            value = props.get(key)
+            if value not in (None, False, '') or (key in ('checked', 'selected', 'expanded', 'pressed')
+                                                  and value is not None):
+                extras.append(f'{key}={json.dumps(value, ensure_ascii=False)}')
+        if node.get('description'):
+            extras.append('description=' + json.dumps(str(node['description']), ensure_ascii=False))
+        suffix = (' ' + ' '.join(extras)) if extras else ''
+        lines.append(f"{'  ' * node['depth']}{ref:<5}{role}{(' ' + text) if text else ''}{suffix}")
+    if result['truncated']:
+        lines.append(f"… 已截断：显示 {result['count']}/{result['total']} 个节点，"
+                     f"用 --max 提高上限或给 target 只看子树")
+    print('\n'.join(lines) if lines else '（没有可显示的无障碍节点）')
+
+
+def _wait_selector(ctx, a):
+    """轮询 DSL/@n 链，四种状态共用一个总超时（而不是每个阶段各等一次）。"""
+    deadline = time.monotonic() + ctx.timeout
+    while True:
+        remaining = deadline - time.monotonic()
+        # 每次只做短探测，把剩余时间留给状态判断；否则 hidden/detached 可能
+        # 在条件已满足后仍卡在下一次 find 的内部等待里。
+        probe = max(0, min(.1, remaining))
+        try:
+            eles, err = _find_matches(ctx, a.value, timeout=probe)
+            if err:
+                # 对已失效的 @n 而言，hidden/detached 已经成立；定位链语法错误
+                # 仍由 _parse_ref_chain 抛出，不会被当成“元素消失”吞掉。
+                if a.state in ('hidden', 'detached') and _parse_ref_chain(a.value):
+                    return None
+                _fail(err)
+            if a.state in ('attached', 'visible'):
+                if eles and (a.state == 'attached' or eles[0].states.is_displayed):
+                    _save_refs(ctx, eles)
+                    return eles[0]
+            else:
+                if not eles:
+                    return None              # hidden / detached：不存在即满足
+                # DOM.describeNode 对已脱离的 backendNodeId 仍可能返回节点；
+                # isConnected 才能可靠区分“隐藏但还连着”与 detached。
+                if eles[0].run_js('return this.isConnected;') is False:
+                    return None             # hidden 语义也包含 detached
+                if a.state == 'hidden' and not eles[0].states.is_displayed:
+                    return None
+                # detached 且节点仍连接时继续等。
+        except (ElementLostError, ContextLostError):
+            if a.state in ('hidden', 'detached'):
+                return None
+            raise
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            _fail(f'等待元素超时：{a.value!r} 未达到 {a.state}（timeout={ctx.timeout}s）')
+        time.sleep(min(.05, remaining))
+
+
+def cmd_wait(ctx, a):
+    kind = a.kind
+    if kind != 'load' and not a.value:
+        _fail(f'wait {kind} 需要一个参数')
+    if kind == 'url':
+        matched = ctx.tab.wait.url_change(a.value, exclude=a.exclude, exact=a.exact,
+                                          timeout=ctx.timeout)
+        if not matched:
+            _fail(f'等待 URL 超时：{a.value!r}（timeout={ctx.timeout}s）')
+        _out(ctx, {'kind': kind, 'url': ctx.tab.url, 'title': ctx.tab.title},
+             f'{ctx.tab.url}\n{ctx.tab.title}')
+        return
+    if kind == 'selector':
+        ele = _wait_selector(ctx, a)
+        if ele is None:
+            _out(ctx, {'kind': kind, 'selector': a.value, 'state': a.state},
+                 f'已满足：{a.value} → {a.state}')
+            return
+        _out(ctx, {'kind': kind, 'selector': a.value, 'state': a.state,
+                   'ref': '@1', **_ele_brief(ele)},
+             f'已满足：{a.value} → {a.state}（@1）')
+        return
+    if kind == 'load':
+        state = a.value or 'complete'
+        if state not in ('interactive', 'complete'):
+            _fail('wait load 的状态只能是 interactive 或 complete')
+        if not ctx.tab.wait.load_state(state, timeout=ctx.timeout):
+            _fail(f'等待加载状态超时：{state}（timeout={ctx.timeout}s）')
+        _out(ctx, {'kind': kind, 'state': state, 'url': ctx.tab.url},
+             f'已满足：document.readyState={state}')
+        return
+    value = ctx.tab.wait.function(a.value, timeout=ctx.timeout)
+    if value is False:
+        _fail(f'等待 JS 条件超时（timeout={ctx.timeout}s）')
+    _out(ctx, {'kind': kind, 'result': value}, repr(value))
+
+
+def cmd_dialog(ctx, a):
+    """查看/接受/关闭 JavaScript 对话框；--next 可预置给下一次 click 触发的弹窗。"""
+    if a.text is not None and not a.accept:
+        _fail('--text 只能和 --accept 一起使用（用于 prompt）')
+    if a.next and not (a.accept or a.dismiss):
+        _fail('--next 需要同时指定 --accept 或 --dismiss')
+    if not (a.accept or a.dismiss):
+        if a.next:
+            _fail('--next 需要同时指定 --accept 或 --dismiss')
+        message = ctx.tab.handle_alert(None, timeout=0)
+        if message is False:
+            _out(ctx, {'open': False}, '当前没有 JavaScript 对话框')
+            return
+        alert = ctx.tab._alert
+        _out(ctx, {'open': True, 'type': alert.type, 'message': message,
+                   'default': alert.defaultPrompt}, str(message))
+        return
+
+    alert = ctx.tab._alert
+    dialog_type = alert.type if alert.activated else None
+    action = 'accept' if a.accept else 'dismiss'
+    message = ctx.tab.handle_alert(a.accept, send=a.text, timeout=ctx.timeout, next_one=a.next)
+    if message is False and not a.next:
+        _fail(f'等待 JavaScript 对话框超时（timeout={ctx.timeout}s）')
+    action_cn = '接受' if a.accept else '关闭'
+    _out(ctx, {'open': not a.next, 'type': dialog_type, 'message': message,
+               'action': action, 'next': a.next},
+         f'已预置下一个对话框：{action_cn}' if a.next else f'已{action_cn}对话框：{message}')
 
 
 # 祖先链在页面侧走一遍 parentElement；稳定 id/class 判定复用 pick/录制器的 locator.js
@@ -772,14 +1368,32 @@ def cmd_explain(ctx, a):
     print(explain_loc(a.locator))
 
 
+def cmd_help(ctx, a):
+    """`hb help wait` / shell 里 `help wait`：只打印一个子命令的帮助。"""
+    if not a.command:
+        a.help_root.print_help()
+        return
+    parser = a.help_parsers.get(a.command)
+    if parser is None:
+        _fail(f'未知子命令：{a.command!r}（hb help 查看全部）')
+    parser.print_help()
+
+
 def cmd_close(ctx, a):
     if len(ctx.browser.tab_ids) < 2:
         _fail('最后一个标签页不能关闭（会连带退出浏览器）')
+    tab_id = ctx.tab.tab_id
+    page = _page_label(ctx, tab_id)
     ctx.tab.close()
-    ctx.state['tab_id'] = None
+    _forget_page(ctx, tab_id)
     ctx.state['refs'] = []
-    _save_state(ctx.port, ctx.state)
-    _out(ctx, {'closed': True}, '已关闭')
+    if ctx.task:
+        _select_owned_or_none(ctx)
+    else:
+        ctx.state['tab_id'] = None
+    _save_ctx(ctx)
+    _out(ctx, {'closed': True, 'page': page, 'tab_id': tab_id},
+         f'已关闭 {page + " " if page else ""}{tab_id}')
 
 
 # ----------------------------------------------------------------高亮
@@ -911,7 +1525,7 @@ def cmd_nohl(ctx, a):
 
 
 # 不需要浏览器连接的子命令（本地即可执行）
-_NO_BROWSER = {cmd_explain}          # 下面 cmd_stop 也加入（它自己按需接管连接）
+_NO_BROWSER = {cmd_explain, cmd_help, cmd_task}  # cmd_stop 也加入（它自己按需接管连接）
 
 
 def cmd_stop(ctx, a):
@@ -937,9 +1551,15 @@ def cmd_stop(ctx, a):
         browser.quit()
     except BaseError as e:
         _fail(f'关闭浏览器失败：{e}')
+    # 浏览器已关闭：本端口所有任务的 target id / @n / pN 都一并作废。
+    for path in STATE_DIR.glob(f'state_{ctx.port}_task_*.json'):
+        path.unlink(missing_ok=True)
+    _registry_file(ctx.port).unlink(missing_ok=True)
+    ctx.task = None
+    ctx.state = _load_state(ctx.port)
     for key in ('headless', 'headless_port', 'browser_id', 'tab_id', 'url', 'refs'):
         ctx.state.pop(key, None)
-    _save_state(ctx.port, ctx.state)
+    _save_ctx(ctx)
     _out(ctx, {'port': ctx.port, 'stopped': True, 'headless': headless,
                'browser_id': browser_id},
          f'已关闭 127.0.0.1:{ctx.port} 上的浏览器'
@@ -978,7 +1598,7 @@ def _explicit_flags(argv):
     flags = set()
     for token in argv:
         name = token.split('=', 1)[0]
-        if name in ('--port', '--timeout', '--headless'):
+        if name in ('--port', '--timeout', '--headless', '--task'):
             flags.add(name)
     return flags
 
@@ -989,9 +1609,13 @@ def _new_ctx(args, explicit=()):
     ctx.headless = getattr(args, 'headless', False)
     ctx.explicit = set(explicit)
     ctx.existing = getattr(args, 'existing', False)
-    ctx.state = _load_state(ctx.port)
+    registry = _load_registry(ctx.port)
+    requested_task = getattr(args, 'task', None)
+    ctx.task = requested_task or registry.get('current')
+    ctx.state = _load_state(ctx.port, ctx.task) if ctx.task else _load_state(ctx.port)
     ctx.base_port = ctx.port      # 用户指定/头行给定的端口，换无头端口时也要记住它
     ctx.browser = ctx.tab = None
+    _ensure_task(ctx)
     return ctx
 
 
@@ -1012,8 +1636,7 @@ def _connect(ctx):
     if ctx.headless:
         saved = ctx.state.get('headless_port')   # 之前为 --headless 记住的端口
         if saved and int(saved) != ctx.port and _debug_alive(saved):
-            ctx.port = int(saved)
-            ctx.state = _load_state(ctx.port)
+            _load_ctx_state(ctx, int(saved))
     switched = False
     while True:
         opts = Options()
@@ -1029,20 +1652,23 @@ def _connect(ctx):
         launched = bool(ctx.browser.command_line)   # 本进程启动的浏览器才有启动参数
         browser_id = ctx.browser.id
         if ctx.state.get('browser_id') not in (None, browser_id):
-            # 端口上的浏览器换过了，上一只的「无头/标签页/引用」全部作废
-            for key in ('headless', 'browser_id', 'tab_id', 'refs'):
+            # 端口上的浏览器换过了，上一只的「无头/标签页/引用/页面别名」全部作废
+            for key in ('headless', 'browser_id', 'tab_id', 'refs', 'pages'):
                 ctx.state.pop(key, None)
+            if ctx.task:
+                ctx.state['next_page'] = 1
+                _ensure_task(ctx)
         known_headless = bool(ctx.state.get('headless')) or ctx.browser.is_headless
         if launched:
             ctx.state.update(headless=bool(ctx.headless), browser_id=browser_id)
             if ctx.headless:
                 ctx.state['headless_port'] = ctx.port
-            _save_state(ctx.port, ctx.state)
+            _save_ctx(ctx)
             break
         if not ctx.headless or known_headless:
             if ctx.browser.is_headless and not ctx.state.get('headless'):
                 ctx.state.update(headless=True, browser_id=browser_id)
-                _save_state(ctx.port, ctx.state)
+                _save_ctx(ctx)
             break
         # --headless 但端口上是有头实例（或无头状态未知）：换端口，不动它
         if ctx.existing:
@@ -1056,17 +1682,20 @@ def _connect(ctx):
         new = _free_port_hint(old)
         if new is None:
             _fail('没有可用端口启动无头实例')
-        base_state = ctx.state if ctx.port == ctx.base_port else _load_state(ctx.base_port)
+        base_state = ctx.state if ctx.port == ctx.base_port else _load_state(ctx.base_port, ctx.task)
         base_state['headless_port'] = new
-        _save_state(ctx.base_port, base_state)
+        _save_state(ctx.base_port, base_state, ctx.task)
         print(f'提示：127.0.0.1:{old} 上已有浏览器且未确认是无头实例，'
               f'--headless 改用 {new} 启动无头实例（已记住，后续 --headless 自动复用）',
               file=sys.stderr)
-        ctx.port = new
-        ctx.state = _load_state(new)
+        _load_ctx_state(ctx, new)
     tab_id = ctx.state.get('tab_id')
-    ctx.tab = (ctx.browser.get_tab(tab_id) if tab_id and tab_id in ctx.browser.tab_ids
-               else ctx.browser.latest_tab)
+    if ctx.task:
+        # 新任务不偷偷接管用户当前标签：先 open（自动新建）或显式 adopt。
+        ctx.tab = ctx.browser.get_tab(tab_id) if tab_id and tab_id in ctx.browser.tab_ids else None
+    else:
+        ctx.tab = (ctx.browser.get_tab(tab_id) if tab_id and tab_id in ctx.browser.tab_ids
+                   else ctx.browser.latest_tab)
 
 
 def _switch_headful(ctx):
@@ -1100,9 +1729,11 @@ def _switch_headful(ctx):
     except BaseError as e:
         _fail(f'关闭无头实例失败：{e}')
     ctx.browser = None
+    _reset_named_task_pages(ctx.port)
+    _load_ctx_state(ctx)
     for key in ('headless', 'headless_port', 'browser_id', 'tab_id', 'url', 'refs'):
         ctx.state.pop(key, None)
-    _save_state(ctx.port, ctx.state)
+    _save_ctx(ctx)
     for _ in range(50):                  # Browser.close 是异步的：等端口真的空出来
         if not _debug_alive(ctx.port):
             break
@@ -1123,7 +1754,8 @@ def _switch_headful(ctx):
     if restored:
         ctx.state['tab_id'] = ctx.tab.tab_id
         ctx.state['url'] = ctx.tab.url
-    _save_state(ctx.port, ctx.state)
+        _register_page(ctx, ctx.tab)          # 当前任务恢复后的首页重新获得 p1
+    _save_ctx(ctx)
     return restored
 
 
@@ -1158,7 +1790,10 @@ def _apply_header(ap, script, ctx, name):
     if '--port' in tokens and '--port' not in ctx.explicit:
         ctx.port = head.port
         ctx.base_port = ctx.port
-        ctx.state = _load_state(ctx.port)
+        _load_ctx_state(ctx)
+    if '--task' in tokens and '--task' not in ctx.explicit:
+        ctx.task = head.task
+        _load_ctx_state(ctx)
     if '--timeout' in tokens and '--timeout' not in ctx.explicit:
         ctx.timeout = head.timeout
     if '--headless' in tokens and '--headless' not in ctx.explicit:
@@ -1188,6 +1823,8 @@ def _sticky_options(ctx, tokens, ns):
         _fail(f'端口只能在 #! 头行或 hb 命令行指定（已连接 {ctx.port}）')
     if '--headless' in tokens and not ctx.headless:
         _fail('无头模式只能在 #! 头行或 hb 命令行指定（连接已建立）')
+    if '--task' in tokens:
+        _fail('任务空间请用 task use NAME 切换；--task 只用于启动参数或 #! 头行')
 
 
 # ----------------------------------------------------------------脚本解释器（遍历 hbscript 的 AST）
@@ -1226,8 +1863,13 @@ def _render_line(cmd, variables):
     quoted = cmd.quoted or [False] * len(cmd.tokens)
     head = interpolate([cmd.tokens[0]], variables)[0]
     args = []
-    for text, q in zip(cmd.tokens[1:], quoted[1:]):
-        v = value_of(text, q, variables, strict=True)
+    for i, (text, q) in enumerate(zip(cmd.tokens[1:], quoted[1:]), 1):
+        # 子动作是语法关键字，不是变量；其后的任务名/URL/定位符仍按原规则取值。
+        keyword = ((head == 'wait' and i == 1 and text in ('url', 'selector', 'load', 'js'))
+                   or (head == 'task' and i == 1 and text in ('list', 'use', 'show', 'default'))
+                   or (head == 'wait' and i == 2 and cmd.tokens[1] == 'load'
+                       and text in ('interactive', 'complete')))
+        v = text if keyword and not q else value_of(text, q, variables, strict=True)
         args.append(v if isinstance(v, str) else str(v))
     return [head] + args
 
@@ -1480,6 +2122,7 @@ def _exec_command(ctx, ap, cmd, args, env):
     if fn is None:  # 只有全局选项的行（"--json" / "--timeout 2"）
         _sticky_options(ctx, tokens, sub)
         return
+    _check_command(ctx, fn)
     saved = (ctx.json, ctx.timeout)
     try:
         # 行内 --json/--timeout 只作用于本行，不污染后续行
@@ -1567,7 +2210,9 @@ def _build_parser():
                     help='脚本/eval 模式：某行失败后继续执行后续行（默认遇错即停）')
     ap.add_argument('--echo', action='store_true', help='脚本/eval 模式：逐行回显命令到 stderr')
     ap.add_argument('--port', type=int, default=9222, help='调试端口（默认 9222）')
-    ap.add_argument('--timeout', type=float, default=5, help='查找超时秒数（默认 5）')
+    ap.add_argument('--timeout', type=float, default=5, help='查找/等待超时秒数（默认 5）')
+    ap.add_argument('--task', metavar='NAME', default=None,
+                    help='选择/创建命名任务空间（不修改 task use 设置的默认空间）')
     # 全局选项同时注册到主命令与所有子命令（放前放后都行）：
     # 子命令层用 SUPPRESS default，未出现时不覆盖主命令层的值
     common = argparse.ArgumentParser(add_help=False)
@@ -1579,7 +2224,8 @@ def _build_parser():
         common.add_argument(flag, default=argparse.SUPPRESS, **kw, help=help_)
     for flag, kw, help_ in (
             ('--port', {'type': int}, '调试端口'),
-            ('--timeout', {'type': float}, '查找超时秒数')):
+            ('--timeout', {'type': float}, '查找/等待超时秒数'),
+            ('--task', {'metavar': 'NAME'}, '命名任务空间')):
         common.add_argument(flag, default=argparse.SUPPRESS, **kw, help=help_)
     # 不给子命令时不报错，而是打印帮助后以 0 退出（人工/AI 都友好）
     sub = ap.add_subparsers(dest='cmd')
@@ -1591,9 +2237,36 @@ def _build_parser():
 
     sub.add_parser('tabs', help='列出标签页', parents=[common]).set_defaults(fn=cmd_tabs)
 
-    p = sub.add_parser('tab', help='切换标签页（id 前缀）', parents=[common])
+    p = sub.add_parser('tab', help='切换标签页（id 前缀；任务内也接受 p1）', parents=[common])
     p.add_argument('id')
     p.set_defaults(fn=cmd_tab)
+
+    sub.add_parser('pages', help='列出当前任务拥有的页面（pN）', parents=[common]).set_defaults(fn=cmd_pages)
+
+    p = sub.add_parser('adopt', help='把已有标签接管进当前任务并分配 pN', parents=[common])
+    p.add_argument('id', nargs='?', default=None, help='标签 id 前缀；省略则取当前标签')
+    p.set_defaults(fn=cmd_adopt)
+
+    p = sub.add_parser('release', help='把任务页面还给用户（不关闭）', parents=[common])
+    p.add_argument('id', nargs='?', default=None, help='pN 或标签 id 前缀；省略则取当前页')
+    p.set_defaults(fn=cmd_release)
+
+    p = sub.add_parser('task', help='任务空间：list / use NAME / show / default（本地操作）', parents=[common])
+    p.add_argument('action', nargs='?', choices=('list', 'use', 'show', 'default'), default='show')
+    p.add_argument('name', nargs='?', default=None)
+    p.set_defaults(fn=cmd_task)
+
+    p = sub.add_parser('handoff', help='把当前任务交给人操作；恢复需 takeover', parents=[common])
+    p.add_argument('message', nargs='?', default=None, help='给人看的说明')
+    p.set_defaults(fn=cmd_handoff)
+
+    sub.add_parser('takeover', help='取回当前任务控制权', parents=[common]).set_defaults(fn=cmd_takeover)
+
+    p = sub.add_parser('finish', help='结束当前任务：关闭其页面，或用 --keep 保留结果页', parents=[common])
+    p.add_argument('--keep', action='append', default=[], metavar='PAGE',
+                   help='保留 pN/标签 id，可重复；保留页会交还用户')
+    p.add_argument('--keep-all', action='store_true', help='保留全部任务页面')
+    p.set_defaults(fn=cmd_finish)
 
     p = sub.add_parser('find', help='查找元素，输出 @n 引用', parents=[common])
     p.add_argument('locator', help='DSL 定位符，或 @n（可接 parent/next/prev 方向轴、>> 后代、> 子元素）')
@@ -1601,6 +2274,13 @@ def _build_parser():
     p.add_argument('--index', type=int, default=None, metavar='N',
                    help='只取第 N 个匹配（1 起，负数从末尾算），结果重新编号为 @1')
     p.set_defaults(fn=cmd_find)
+
+    p = sub.add_parser('snapshot', help='无障碍语义快照；可操作节点存为 @n 引用', parents=[common])
+    p.add_argument('target', nargs='?', default=None,
+                   help='可选子树：定位符/@n；目标是 iframe 时读取整个 frame 文档')
+    p.add_argument('--full', action='store_true', help='保留所有未忽略角色（默认省略 generic 等纯布局节点）')
+    p.add_argument('--max', type=int, default=200, metavar='N', help='最多输出 N 个节点（默认 200）')
+    p.set_defaults(fn=cmd_snapshot)
 
     for name, help_ in (('click', '点击'), ('input', '输入文本（先清空）'), ('text', '读文本'),
                         ('attr', '读属性'), ('html', '读 outerHTML')):
@@ -1610,7 +2290,21 @@ def _build_parser():
             p.add_argument('text', help='要输入的文本')
         elif name == 'attr':
             p.add_argument('name', help='属性名')
+        elif name == 'click':
+            p.add_argument('--wait-popup', action='store_true',
+                           help='等待新标签页；回执包含 popups，但不自动切换')
         p.set_defaults(fn=globals()[f'cmd_{name}'])
+
+    p = sub.add_parser('download', help='点击触发下载并等待完成（复用 DownloadMission）', parents=[common])
+    p.add_argument('target', help='定位符或 @n 引用')
+    p.add_argument('--path', default=None, help='保存目录（默认浏览器下载目录）')
+    p.add_argument('--rename', default=None, help='保存文件名')
+    p.add_argument('--suffix', default=None, help='配合 --rename 指定后缀')
+    p.add_argument('--new-tab', action='store_true', help='下载发生在新标签时也能捕获')
+    p.add_argument('--by-js', action='store_true', help='用 JS click 触发')
+    p.add_argument('--file-exists', choices=('rename', 'overwrite', 'skip'), default=None,
+                   help='目标文件已存在时的策略')
+    p.set_defaults(fn=cmd_download)
 
     p = sub.add_parser('parents', parents=[common],
                        help='祖先链：目标自身 + 所有父级，只报 tag / 稳定 id / 稳定 class（省略目标 = @1）')
@@ -1639,12 +2333,30 @@ def _build_parser():
     p.add_argument('code')
     p.set_defaults(fn=cmd_js)
 
+    p = sub.add_parser('wait', help='显式等待：url / selector / load / js（超时用 --timeout）', parents=[common])
+    p.add_argument('kind', choices=('url', 'selector', 'load', 'js'))
+    p.add_argument('value', nargs='?', default=None,
+                   help='url=包含/相等的 URL；selector=定位符；load=interactive|complete；js=JS 函数体')
+    p.add_argument('--state', choices=('attached', 'visible', 'hidden', 'detached'), default='visible',
+                   help='selector 的等待状态（默认 visible）')
+    p.add_argument('--exact', action='store_true', help='url 完整相等（默认包含即可）')
+    p.add_argument('--exclude', action='store_true', help='url 不包含/不等于目标时才算满足')
+    p.set_defaults(fn=cmd_wait)
+
     p = sub.add_parser('shot', help='截图（默认 hb_shot.png）', parents=[common])
     p.add_argument('path', nargs='?', default='hb_shot.png')
     p.add_argument('--full', action='store_true', help='整页截图')
     p.set_defaults(fn=cmd_shot)
 
     sub.add_parser('url', help='当前页 url/标题', parents=[common]).set_defaults(fn=cmd_url)
+
+    p = sub.add_parser('dialog', help='查看/接受/关闭 JavaScript 对话框（alert/confirm/prompt）', parents=[common])
+    action = p.add_mutually_exclusive_group()
+    action.add_argument('--accept', action='store_true', help='接受；prompt 可配合 --text')
+    action.add_argument('--dismiss', action='store_true', help='取消/关闭')
+    p.add_argument('--text', default=None, help='接受 prompt 时输入的文本')
+    p.add_argument('--next', action='store_true', help='不处理当前弹窗，预置处理下一个弹窗')
+    p.set_defaults(fn=cmd_dialog)
 
     p = sub.add_parser('hl', help='高亮元素（outline，不占布局）', parents=[common])
     p.add_argument('targets', nargs='*',
@@ -1662,6 +2374,10 @@ def _build_parser():
     p = sub.add_parser('explain', help='DSL 调试（无需浏览器）', parents=[common])
     p.add_argument('locator')
     p.set_defaults(fn=cmd_explain)
+
+    p = sub.add_parser('help', help='查看全部或某个子命令帮助：hb help wait（无需浏览器）')
+    p.add_argument('command', nargs='?', default=None)
+    p.set_defaults(fn=cmd_help)
 
     sub.add_parser('close', help='关闭当前标签页', parents=[common]).set_defaults(fn=cmd_close)
 
@@ -1700,6 +2416,7 @@ def _build_parser():
                    help='传给预加载脚本的参数 → 脚本里用 ${1}/${2}…、${argc}、${argv} 取用')
     p.set_defaults(fn=cmd_shell)
 
+    sub.choices['help'].set_defaults(help_root=ap, help_parsers=dict(sub.choices))
     ap.hb_subcommands = set(sub.choices)
     return ap
 
@@ -1738,6 +2455,7 @@ def _dispatch(ap, argv):
     try:
         if needs_browser:
             _connect(ctx)
+        _check_command(ctx, args.fn)
         args.fn(ctx, args)
     finally:
         if needs_browser:

@@ -46,6 +46,9 @@ tab.ele('@1 >> css=li:nth-child(3)')      # 引用链里也能用
 |---|---|
 | 查找 | 页面/元素/ShadowRoot/Frame 四级查找，相对定位（parent/next/east…），负 index |
 | 页面 | Tab/BrowserContext 管理、导航、加载状态机、alert、cookie/storage/缓存 |
+| 任务 | 命名任务空间、pN 永久页面别名、adopt/release、handoff/takeover、finish --keep |
+| 观察 | 页面/元素截图、Accessibility 语义快照（角色/名称/值/状态，可接 @n 引用）、Frame 子树 |
+| 等待 | URL（包含/精确/排除）、元素 attached/visible/hidden/detached、readyState、JS 条件 |
 | 交互 | 点击（随机探测/定点/多击/新 tab/下载/上传）、输入（CJK/组合键）、下拉、勾选、拖拽、动作链、滚动 |
 | 监听 | `tab.listen.*`（wait/steps/wait_silent，HTTP/WebSocket/SSE 包）、`tab.console.*` |
 | 采集 | 截图（页面全页/裁剪、元素）、保存 mhtml/pdf、`ele.src()`/`ele.save()`（含 blob/data:） |
@@ -79,13 +82,21 @@ hb open www.baidu.com                & rem 缺协议自动补：裸域名 → ht
 hb find "#kw"                        & rem DSL 定位，输出 @1/@2… 引用
 hb find ".item" --all               & rem 返回全部匹配（默认只列前 10 条）
 hb find ".item" --index 3           & rem 只取第 3 个匹配并编号 @1；--index -1 取最后一个
+hb snapshot                          & rem 语义快照；按钮/输入框/链接等直接获得 @n
+hb snapshot "#c1"                   & rem 只看一个子树；目标是 iframe 时读整个 frame
+hb wait selector "#ok"             & rem 等元素可见；--state attached/hidden/detached
+hb wait url "/success"             & rem 等 URL；另有 wait load / wait js
+hb dialog --accept                  & rem 接受 alert/confirm/prompt；--dismiss 关闭
+hb help wait                         & rem 只看一个命令的完整帮助（无需连接浏览器）
 hb text "@2 >> .price"              & rem 在第 2 个匹配里继续找：>> 后代，> 直接子元素
 hb attr "@2 parent" id              & rem 方向轴：parent / next / prev（可 parent(2)、next(.btn)）
 hb parents "@1"                     & rem 祖先链：自身+所有父级，只报 tag / 稳定 id / 稳定 class
                                     & rem 省略目标 = @1；动态哈希 class、状态类（active）、生成式 id（el-id-9964-9140）自动滤掉
 hb common "@1" "@2"                 & rem 两个目标的最近共同父元素（LCA），结果存成 @1
                                     & rem 例：hb common "owntext*=项目名称" "owntext*=文件夹"（纯文本用 owntext*= 最准）
-hb click "@1"                        & rem 按引用点击（也可 hb click "#kw"）
+hb click "@1"                        & rem 按引用点击；JSON 回执带 popups/dialog
+hb click "#open" --wait-popup        & rem 等新标签，回执给它分配 pN（任务内），不自动切页
+hb download "#dl" --path .          & rem 点击下载并等待完成；支持 --rename / --file-exists
 hb input "@1" "关键词"               & rem 清空后输入
 hb press "@1" Enter                  & rem 按键：Enter / Tab / Escape / ArrowDown / ctrl+a（发真实按键事件）
 hb select "#city" "上海" --by value    & rem 下拉框选择：默认按选项文本，--by value / --by index
@@ -136,6 +147,38 @@ hbh run flow.hb
   后续命令不必靠 UA 猜；外部启动且改写 UA 的无头实例可能识别不出，会自动另起一只。
 - `--headless --existing` 只接管已有的无头实例，不会启动新的。
 - 脚本头行同样支持：`#! hb --headless --port 9222`。
+
+### 任务空间：`--task` / `pN` / `handoff`
+
+一个用户目标可以对应一个命名任务空间。每个空间有独立的当前标签、`@n` 引用和 `pN`
+页面别名；同一端口的默认会话仍保持原有行为。无需守护进程，状态落在
+`~/.happybrowser/` 下，逐条 `hb`、`.hb` 与 `hb shell` 都能共享。
+
+```bat
+hb --task research open https://example.com   & rem 第一次 open 自动新建 p1，不导航用户当前标签
+hb --task research open https://a.com --new  & rem p2
+hb --task research pages                     & rem 只列本任务页面；tabs 仍列浏览器全部标签
+hb --task research tab p1                    & rem 用稳定别名切页，不必复制 CDP target id
+hb --task research snapshot                  & rem @n 也是任务独立的
+hb --task research release p1                & rem 还给用户，不关闭；pN 此后不复用
+```
+
+- `--task NAME` 是**一次性选择/创建**；`hb task use "NAME"` 才把后续普通 `hb` 命令
+  切换到该空间。`task list` 列表、`task show` 看当前、`task default` 回默认会话。
+- 新任务不会偷偷接管用户当前标签；第一次 `open` 自动新建，或用
+  `hb --task NAME adopt <标签id前缀>` 显式接管。`adopt` 省略 id 时取当前标签。
+- `release` 只解除所有权；`close` 才关闭当前页。`finish` 默认关闭任务仍拥有的页面，
+  `--keep p2`（可重复）或 `--keep-all` 留下结果页并交还用户。即使只剩最后一个标签，
+  `finish` 也会保留它，绝不连带退出浏览器。不再想由任务关闭的用户页应先 `release`。
+- `handoff "请完成登录"` 激活当前页并把空间标为人工控制；该空间的浏览器命令会提示
+  先 `takeover`，不会偷偷继续操作。`task show/pages/tabs/release/finish/stop` 仍可用。
+  这是协作式所有权，不是防止其他程序直连 CDP 的安全沙箱。
+- `hb stop` 关闭端口浏览器时会同时清理该端口全部任务状态；shell 的 `headful`
+  重启浏览器后，所有旧 pN/@n 也会失效。
+
+在 shell 里可直接 `task use "research"`、`pages`、`handoff`、`takeover`、`finish`。
+切换任务会切换当前页与 @n 引用；shell 的 `let` 变量仍是整个 shell 共享的。
+脚本头也可写 `#! hb --task research --port 9222`。
 
 ### `.hb` 脚本：一次进程跑完全部命令
 
@@ -219,6 +262,58 @@ hb --json -e "open https://example.com" -e "find .lnk"   & rem 每行一条 JSON
 用 subprocess / argv 数组调用时直接传真实换行即可（`hb -e "open …\nfind …"`）。
 `-c` / `--echo` 对 `-e` 同样有效（`hb -c -e "…"`）；代码本身以 `-` 开头时
 用 `--eval=CODE` 形式。
+
+### AI 观察与显式等待：`snapshot` / `wait`
+
+`snapshot` 走 Chrome Accessibility 树，输出角色、可读名称、值、链接 href 和状态；
+按钮、链接、输入框等可操作节点会直接缓存成现有 `@n`，不需要再抄一遍定位符：
+
+```text
+hb [1]> snapshot
+RootWebArea "登录"
+  heading "欢迎"
+  @1   textbox "账号"
+  @2   textbox "密码"
+  @3   button "登录"
+```
+
+实际输出中可操作节点左侧会带 `@1`、`@2`…，接着即可 `click @3` / `input @1 "张三"`。
+`--json` 返回完整 `nodes/count/total/truncated/refs`；每次快照会像 `find` 一样换代 `@n`。
+
+```bat
+hb snapshot --max 100               & rem 默认最多 200 个节点，防止大页面刷屏
+hb snapshot "#result"               & rem 只看定位符/@n 对应的子树
+hb snapshot "#frm"                  & rem iframe/frame 自动进入；同域和 OOPIF 都支持
+hb snapshot --full                  & rem 默认省略 generic 等布局角色；--full 保留全部未忽略角色
+```
+
+核心库对应 `tab.snapshot()`、`ele.snapshot()`、`frame.snapshot()`，返回结构化字典。
+跨 Frame 的引用仍使用同一套 `@n`，后续 `click/input/text` 不必关心 OOPIF 细节。
+
+`wait` 把常用的固定 `sleep` 换成条件等待，超时统一用全局/行内 `--timeout`（默认 5 秒）：
+
+```bat
+hb wait url "/dashboard"                       & rem URL 包含；--exact 完整相等，--exclude 反向
+hb wait selector "#result"                     & rem 默认 visible
+hb wait selector "#result" --state attached    & rem 只要求在 DOM 中
+hb wait selector "#old" --state hidden         & rem 也可 detached
+hb wait load                                   & rem document.readyState=complete
+hb wait load interactive
+hb wait js "return window.appReady === true"   & rem 反复执行，直到 JS 返回真值
+```
+
+元素等待命中后会把匹配缓存为 `@1`，可直接接 `text @1`。核心库对应
+`tab.wait.url_change(..., exact=True)`、`tab.wait.load_state()`、`tab.wait.function()`。
+
+JavaScript 对话框用 `dialog` 查看/处理：无参数只读；`--accept` 接受，`--dismiss` 取消，
+`--accept --text "内容"` 填 prompt；`--accept --next` 可预置处理下一次操作触发的弹窗。
+模态弹窗会阻塞新 CDP 会话的初始化，因此建议在同一个 `hb -e`、`.hb` 或 `hb shell`
+连接里触发并处理，例如：
+
+```hb
+dialog --accept --next
+click "#delete"
+```
 
 ### `hb pick`：点一下元素，拿到多种定位写法
 

@@ -25,6 +25,8 @@ pytestmark = pytest.mark.skipif(not HAS_BROWSER, reason='本机未找到 Chromiu
 HTML = '''<!DOCTYPE html><html><head><title>hb-cli 测试页</title></head><body>
 <input id="q" type="search" placeholder="输入">
 <button id="go" onclick="document.getElementById('out').textContent='你好 '+document.getElementById('q').value">提交</button>
+<button id="pop" onclick="window.open('frame.html','_blank')">弹窗</button>
+<button id="dl" onclick="var a=document.createElement('a');a.href='/download.txt';a.download='download.txt';a.click()">下载</button>
 <p id="out" data-flag="1"></p>
 <a class="lnk" href="#a">A</a><a class="lnk" href="#b">B</a>
 <div class="card" id="c1"><h3>Card A</h3><button class="buy">buy-A</button></div>
@@ -59,9 +61,11 @@ def server():
         def do_GET(self):
             route = self.path.split('?', 1)[0]
             text = {'/frame.html': FRAME_HTML, '/frame2.html': FRAME2_HTML, '/x.html': X_HTML}.get(route, HTML)
-            body = text.replace('__PORT__', str(self.server.server_address[1])).encode()
+            body = (b'happybrowser-download' if route == '/download.txt' else
+                    text.replace('__PORT__', str(self.server.server_address[1])).encode())
             self.send_response(200)
-            self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self.send_header('Content-Type', 'text/plain; charset=utf-8' if route == '/download.txt'
+                             else 'text/html; charset=utf-8')
             self.send_header('Content-Length', str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -87,8 +91,11 @@ def port(server):
     try:
         b.quit()
     finally:
-        f = Path.home() / '.happybrowser' / f'state_{p}.json'
-        f.unlink(missing_ok=True)
+        state_dir = Path.home() / '.happybrowser'
+        (state_dir / f'state_{p}.json').unlink(missing_ok=True)
+        (state_dir / f'tasks_{p}.json').unlink(missing_ok=True)
+        for f in state_dir.glob(f'state_{p}_task_*.json'):
+            f.unlink(missing_ok=True)
 
 
 def hb(port, *args, expect_fail=False):
@@ -114,6 +121,175 @@ def test_full_workflow(port, server):
     assert '你好 世界' in hb(port, 'text', '#out')
     assert hb(port, 'attr', '#q', 'type') == 'search'
     assert 'hb-cli 测试页' in hb(port, 'js', 'return document.title')
+
+
+def test_click_popup_receipt_and_download(port, server, tmp_path):
+    hb(port, 'open', server)
+    main_id = json.loads(hb(port, 'url', '--json'))['url']
+    result = json.loads(hb(port, 'click', '#pop', '--wait-popup', '--json'))
+    assert result['clicked'] == '#pop' and len(result['popups']) == 1
+    popup = result['popups'][0]
+    assert popup['tab_id'] != result['tab_id'] and popup['url'].endswith('frame.html')
+    assert result['dialog'] is None
+
+    # 回执不会擅自切到新标签；用户明确 tab 后再 close。
+    assert json.loads(hb(port, 'url', '--json'))['url'] == main_id
+    hb(port, 'tab', popup['tab_id'])
+    hb(port, 'close')
+    hb(port, 'tab', result['tab_id'])
+
+    out = json.loads(hb(port, 'download', '#dl', '--path', str(tmp_path),
+                        '--rename', 'saved.txt', '--json'))
+    assert out['state'] in ('completed', 'renamed') and out['name'] == 'saved.txt'
+    saved = Path(out['path'])
+    assert saved.is_file() and saved.read_bytes() == b'happybrowser-download'
+
+
+def test_task_space_lifecycle(port, server):
+    user = json.loads(hb(port, 'open', server, '--json'))
+    first = json.loads(hb(port, '--task', 'job', 'open', server + '?one=1', '--json'))
+    assert first['page'] == 'p1' and first['tab_id'] != user['tab_id']
+    # 一次性 --task 不把默认会话切走，也没有导航用户原来的标签。
+    assert json.loads(hb(port, 'url', '--json'))['url'] == server
+
+    second = json.loads(hb(port, 'open', server + '?two=1', '--new', '--task', 'job', '--json'))
+    assert second['page'] == 'p2'
+    pages = json.loads(hb(port, '--task', 'job', 'pages', '--json'))
+    assert [p['page'] for p in pages] == ['p1', 'p2']
+    hb(port, '--task', 'job', 'tab', 'p1')
+    assert json.loads(hb(port, '--task', 'job', 'url', '--json'))['url'].endswith('?one=1')
+
+    adopted = json.loads(hb(port, '--task', 'job', 'adopt', user['tab_id'], '--json'))
+    assert adopted['page'] == 'p3'
+    hb(port, '--task', 'job', 'release', 'p3')       # 用户原标签只释放，不关
+    hb(port, '--task', 'job', 'release', 'p1')
+    all_tabs = json.loads(hb(port, '--task', 'job', 'tabs', '--json'))
+    owned = {t['tab_id']: t['owned'] for t in all_tabs}
+    assert owned[user['tab_id']] is False and owned[first['tab_id']] is False
+    assert owned[second['tab_id']] is True
+
+    hb(port, '--task', 'job', 'handoff', '请人工登录')
+    hb(port, '--task', 'job', 'url', expect_fail=True)  # handoff 后普通命令被拒绝
+    assert json.loads(hb(port, 'url', '--json'))['url'] == server  # 默认会话不受阻塞
+    shown = json.loads(hb(port, '--task', 'job', 'task', 'show', '--json'))
+    assert shown['status'] == 'handoff'
+    hb(port, '--task', 'job', 'takeover')
+    assert json.loads(hb(port, '--task', 'job', 'url', '--json'))['url'].endswith('?two=1')
+
+    fourth = json.loads(hb(port, '--task', 'job', 'open', server + '?four=1', '--new', '--json'))
+    assert fourth['page'] == 'p4'                     # release 后也不复用 p1/p3
+    done = json.loads(hb(port, '--task', 'job', 'finish', '--keep', 'p2', '--json'))
+    assert [p['tab_id'] for p in done['closed']] == [fourth['tab_id']]
+    assert [p['tab_id'] for p in done['kept']] == [second['tab_id']]
+    remaining = json.loads(hb(port, 'tabs', '--json'))
+    remaining_ids = {t['tab_id'] for t in remaining}
+    assert fourth['tab_id'] not in remaining_ids
+    assert {user['tab_id'], first['tab_id'], second['tab_id']} <= remaining_ids
+    assert json.loads(hb(port, 'task', 'list', '--json')) == []
+
+    # task use 才是 sticky 默认空间；task default 返回兼容的旧会话。
+    hb(port, 'task', 'use', 'sticky')
+    assert json.loads(hb(port, 'task', 'show', '--json'))['task'] == 'sticky'
+    hb(port, 'task', 'default')
+    assert json.loads(hb(port, 'task', 'show', '--json'))['task'] is None
+
+
+def test_finish_never_closes_last_browser_tab(port, server):
+    hb(port, 'open', server)
+    browser = Browser.attach(port)
+    ids = list(browser.tab_ids)
+    if len(ids) > 1:
+        browser.close_tabs(ids[1:])            # 保留 latest_tab 指向的第一个
+    assert len(browser.tab_ids) == 1
+    hb(port, '--task', 'last-one', 'adopt')
+    out = json.loads(hb(port, '--task', 'last-one', 'finish', '--json'))
+    assert out['closed'] == [] and out['kept'][0]['reason'] == 'last_tab'
+    assert browser.is_alive and len(browser.tab_ids) == 1
+    hb(port, 'url')                            # 默认会话仍可继续接管同一浏览器
+
+
+def test_snapshot_refs_subtree_and_frame(port, server):
+    """snapshot 读懂页面；可操作节点直接复用 @n，子树/Frame 都可聚焦。"""
+    hb(port, 'open', server)
+    data = json.loads(hb(port, 'snapshot', '--json'))
+    assert data['count'] > 0 and data['url'] == server
+    submit = next(n for n in data['nodes'] if n['role'] == 'button' and n['name'] == '提交')
+    assert submit['ref'].startswith('@') and data['refs'] > 0
+    hb(port, 'click', submit['ref'])
+    assert hb(port, 'text', '#out') == '你好'  # hb() 会 strip 输出末尾空格
+
+    # 只看第二张卡片：不把第一张卡片的按钮混进来。
+    card = json.loads(hb(port, 'snapshot', '#c2', '--json'))
+    names = [n.get('name') for n in card['nodes']]
+    assert 'buy-B' in names and 'buy-A' not in names
+    assert 'StaticText' in {n['role'] for n in card['nodes']}
+    human = hb(port, 'snapshot', '#c2')
+    assert '@1' in human and 'button "buy-B"' in human
+
+    # iframe 引用复活后也会转成 Frame，读取内部文档而不是只看宿主元素。
+    tab = Browser.attach(port).latest_tab
+    tab.ele('#frm').wait.doc_loaded()
+    hb(port, 'find', '#frm')
+    frame = json.loads(hb(port, 'snapshot', '@1', '--json'))
+    inner = next(n for n in frame['nodes'] if n['role'] == 'button' and n.get('name') == 'inner')
+    hb(port, 'click', inner['ref'])             # Frame 内节点的 @n 也能直接操作
+    assert hb(port, 'text', '#out') == 'frame click'
+
+    limited = json.loads(hb(port, 'snapshot', '--max', '1', '--json'))
+    assert limited['count'] == 1 and limited['truncated'] is True
+    hb(port, 'snapshot', '--max', '0', expect_fail=True)
+
+
+def test_wait_url_selector_load_and_js(port, server):
+    hb(port, 'open', server)
+    assert server in hb(port, 'wait', 'url', 'index.html')
+    hb(port, 'wait', 'url', server, '--exact')
+    hb(port, 'wait', 'url', 'not-this-url', '--exclude')
+    hb(port, 'wait', 'load')
+    assert json.loads(hb(port, 'wait', 'load', 'interactive', '--json'))['state'] == 'interactive'
+
+    # 异步插入元素：默认等 visible，命中后顺便缓存为 @1。
+    hb(port, 'js', "setTimeout(function(){var p=document.createElement('p');"
+                   "p.id='later';p.textContent='到了';document.body.appendChild(p)},80);return true")
+    out = json.loads(hb(port, '--timeout', '3', 'wait', 'selector', '#later', '--json'))
+    assert out['state'] == 'visible' and out['ref'] == '@1'
+    assert hb(port, 'text', '@1') == '到了'
+    hb(port, 'wait', 'selector', '#later', '--state', 'attached')
+
+    hb(port, 'js', "document.getElementById('later').style.display='none';return true")
+    hb(port, 'wait', 'selector', '#later', '--state', 'hidden')
+    hb(port, 'js', "setTimeout(function(){document.getElementById('later').remove()},50);return true")
+    hb(port, '--timeout', '3', 'wait', 'selector', '#later', '--state', 'detached')
+    hb(port, 'find', '#q')
+    hb(port, 'js', "document.getElementById('q').remove();return true")
+    hb(port, 'wait', 'selector', '@1', '--state', 'detached')  # 已失效引用也算 detached
+
+    hb(port, 'js', "window.__waitFlag=false;setTimeout(function(){window.__waitFlag='ready'},80);return true")
+    out = json.loads(hb(port, '--timeout', '3', 'wait', 'js', 'return window.__waitFlag', '--json'))
+    assert out['result'] == 'ready'
+    # JS 的 {} / [] 都是真值，不能被 Python 的假值规则误判成超时。
+    assert json.loads(hb(port, 'wait', 'js', 'return ({})', '--json'))['result'] == {}
+    hb(port, '--timeout', '.02', 'wait', 'url', 'never-match', expect_fail=True)
+
+
+def test_dialog_inspect_accept_dismiss_and_next(port, server):
+    hb(port, 'open', server)
+    assert json.loads(hb(port, 'dialog', '--json')) == {'open': False}
+    # 模态对话框会阻塞“新进程”的 Page.enable；在同一个 -e/脚本/shell 连接里处理。
+    out = hb(port, '-e', "js \"setTimeout(function(){alert('注意')},50);return true\"",
+             '-e', 'dialog --accept --json').splitlines()
+    out = json.loads(out[-1])
+    assert out['message'] == '注意' and out['action'] == 'accept'
+    assert json.loads(hb(port, 'dialog', '--json')) == {'open': False}
+
+    out = hb(port, '-e', "js \"setTimeout(function(){confirm('继续吗')},50);return true\"",
+             '-e', 'dialog --dismiss --json').splitlines()
+    out = json.loads(out[-1])
+    assert out['message'] == '继续吗' and out['action'] == 'dismiss'
+
+    # --next 用于“下一条 click/js 会触发弹窗”的脚本，不必另起进程抢事件。
+    hb(port, '-e', 'dialog --accept --next', '-e', "js \"alert('下一个');return true\"")
+    assert json.loads(hb(port, 'dialog', '--json')) == {'open': False}
 
 
 def test_ref_invalidation_on_navigation(port, server):
@@ -240,6 +416,34 @@ def _run_shell(port, args, stdin, timeout=90):
                           timeout=timeout, env={**os.environ, 'HB_NO_HISTORY': '1'})
 
 
+def test_shell_task_switch_handoff_and_finish(port, server):
+    commands = [
+        'open ' + server + '?a=1',
+        'find "#go"',
+        'task use "shellB"',
+        'open ' + server + '?b=1',
+        'task use "shellA"',
+        'text @1',                       # 切回来后，shellA 的引用仍在
+        'pages',
+        'handoff "请操作"',
+        'url',                         # 被拒绝，但 shell 继续
+        'takeover',
+        'wait load complete',
+        'url',
+        'finish --keep-all',
+        'task show',
+        'exit',
+        '',
+    ]
+    r = _run_shell(port, ['--task', 'shellA'], '\n'.join(commands))
+    assert r.returncode == 0, r.stderr
+    assert "已切换到任务空间 'shellB'" in r.stdout
+    assert "已切换到任务空间 'shellA'" in r.stdout
+    assert 'p1' in r.stdout and '提交' in r.stdout and '已取回任务' in r.stdout
+    assert "已结束任务 'shellA'" in r.stdout and '默认（非任务空间）' in r.stdout
+    assert '已 handoff 给人操作；请先 takeover' in r.stderr
+
+
 def test_shell_preload_script(port, server, tmp_path):
     """hb shell flow.hb：同 ipython -i —— 先执行脚本（变量/@1 保留）再进交互。"""
     pre = tmp_path / 'flow.hb'
@@ -271,6 +475,17 @@ def test_no_args_shows_help():
                        encoding='utf-8', timeout=60)
     assert r.returncode == 0, r.stderr
     assert 'usage: hb' in r.stdout and 'explain' in r.stdout and r.stderr == ''
+
+
+def test_targeted_help_without_browser():
+    exe = Path(sys.executable).parent / 'hb.exe'
+    r = subprocess.run([str(exe), 'help', 'wait'], check=False, capture_output=True, text=True,
+                       encoding='utf-8', timeout=60)
+    assert r.returncode == 0 and 'usage: hb wait' in r.stdout
+    assert 'selector' in r.stdout and r.stderr == ''
+    r = subprocess.run([str(exe), 'help', 'not-a-command'], check=False, capture_output=True, text=True,
+                       encoding='utf-8', timeout=60)
+    assert r.returncode != 0 and '未知子命令' in r.stderr
 
 
 def test_explain_without_browser():
@@ -364,7 +579,11 @@ def test_ref_chain_enters_oopif():
         hb(port, 'open', url)
         assert b.latest_tab.ele('#x')._is_diff_domain is True      # 确认真的是跨进程 frame
         hb(port, 'find', '#x')
-        hb(port, 'click', '@1 >> #x-btn')
+        frame = json.loads(hb(port, 'snapshot', '@1', '--json'))
+        inner = next(n for n in frame['nodes'] if n['role'] == 'button' and n.get('name') == 'x')
+        hb(port, 'click', inner['ref'])
+        hb(port, 'find', '#x')                  # snapshot 会换代 @n，重新取 iframe 引用
+        hb(port, 'click', '@1 >> #x-btn')       # 原有引用链入口也回归一次
         hb(port, 'find', '@1 >> #o')
         assert hb(port, 'text', '@1') == 'oopif-ok'
     finally:

@@ -353,6 +353,16 @@ class PageBase(Messenger):
         except (JSONDecodeError, TypeError):
             return None
 
+    def snapshot(self, target=None, full=False, max_nodes=200):
+        """获取当前文档或 target 子树的无障碍语义快照。
+
+        返回 {nodes, count, total, truncated}；nodes 按先序排列，含 role/name/value、
+        状态 properties 和可接回 Element 的 backend_id。默认省略 generic 等纯布局节点，
+        full=True 保留全部未忽略角色。跨域 iframe 请在其 Frame 对象上调用。
+        """
+        from .._functions.snapshot import get_snapshot
+        return get_snapshot(self, target=target, full=full, max_nodes=max_nodes)
+
     @property
     def active_ele(self):
         return self._run_js_loaded('return document.activeElement;')

@@ -327,6 +327,10 @@ class Element(object):
     def run_async_js(self, script, *args, as_expr=False):
         run_js(self, script, as_expr, 0, args)
 
+    def snapshot(self, full=False, max_nodes=200):
+        """获取以当前元素为根的子树无障碍语义快照。"""
+        return self.owner.snapshot(target=self, full=full, max_nodes=max_nodes)
+
     # ----------资源 / 截图（M5）----------
     def src(self, timeout=None, base64_to_bytes=True):
         """获取元素资源内容（img/link/script 等的 src）。data: 直接解码，blob: 经 XHR 抓取，

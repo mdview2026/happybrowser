@@ -78,9 +78,10 @@ hb shell                        & rem 这次横幅不再带「无头实例」
 
 ## 2. 一行 = 一条子命令
 
-shell 里不需要再写 `hb`。所有 `hb` 子命令原样可用（`open` / `find` / `click` / `input` /
-`text` / `attr` / `html` / `press` / `select` / `js` / `shot` / `url` / `tabs` / `tab` /
-`hl` / `nohl` / `pick` / `explain` / `close` / `run`），另有 `.hb` 内建语句
+shell 里不需要再写 `hb`。所有 `hb` 子命令原样可用（`open` / `find` / `snapshot` /
+`click` / `input` / `text` / `attr` / `html` / `press` / `select` / `js` / `wait` / `shot` /
+`url` / `dialog` / `tabs` / `tab` / `pages` / `adopt` / `release` / `task` / `handoff` /
+`takeover` / `finish` / `download` / `hl` / `nohl` / `pick` / `explain` / `close` / `run`），另有 `.hb` 内建语句
 （`let` / `set` / `sleep` / `echo` / `debug` / `info` / `warn` / `error` / `loglevel` /
 `assert` / `if` / `elif` / `else` / `loop` / `for` / js 围栏块）和 shell 元命令（见第 8 节）。
 
@@ -213,6 +214,68 @@ hb [1]> ```js
 - 忘了闭栏 / 标记不是 `js` / 块内没代码 → 报错（带行号）。
 - 单行短探针仍是 `js "return document.title"`（引号形式会做 `${}` 插值）。
 
+### 6.1 语义快照、显式等待与弹窗
+
+AI 或人工探索页面时，先 `snapshot` 通常比猜 CSS 更直接。它输出 Accessibility 角色、
+名称、值和状态；可操作节点自动成为 `@n`，与 `find` 的引用完全通用：
+
+```
+hb [1]> snapshot
+hb [2]> click @3
+hb [3]> snapshot "#result"             # 只看子树
+hb [4]> snapshot "#frm"                # 进入同域/跨域 frame
+hb [5]> snapshot --max 100 --json      # 限制节点数 / 结构化输出
+```
+
+每次 `snapshot` 都会换代 `@n` 缓存。默认省略 generic 等纯布局角色，`--full` 保留全部
+未忽略角色；默认最多 200 个节点，大页面建议给子树目标或调 `--max`。
+
+显式等待可避免在 shell 和脚本里反复试固定 `sleep`：
+
+```
+hb [6]> wait url "/dashboard"
+hb [7]> wait selector "#result"                  # 默认 visible
+hb [8]> wait selector "#old" --state detached   # 另有 attached/hidden
+hb [9]> wait load                                # complete；也可 wait load interactive
+hb [10]> wait js "return window.appReady === true"
+```
+
+等待使用当前 `--timeout`；selector 成功后结果存为 `@1`。URL 默认按“包含”匹配，可加
+`--exact` / `--exclude`。JS 与 `js` 命令一样写函数体，返回真值即完成。
+
+`dialog` 无参数查看当前 JavaScript 对话框，`--accept` / `--dismiss` 处理，prompt 可用
+`--accept --text "内容"`。若下一条命令会触发弹窗，先 `dialog --accept --next` 再操作。
+模态弹窗可能阻塞另一个新进程的 CDP 初始化，优先留在当前 shell/脚本里处理。
+
+`click` 的 JSON 回执会包含 `popups` 和 `dialog`；`click "#open" --wait-popup` 会显式等待
+新标签，但不会自动切过去。`download "#dl" --path . --rename "data.txt"` 封装点击下载、
+捕获 DownloadMission 与等待完成，文件冲突可加 `--file-exists rename|overwrite|skip`。
+
+### 6.2 任务空间与人机交接
+
+```
+hb [1]> task use "research"          # 创建并设为后续默认任务
+hb [2]> open https://example.com     # 新任务第一次 open 自动新建 p1
+hb [3]> open https://a.com --new     # p2
+hb [4]> pages                        # 本任务页面；tabs 则是浏览器全部标签
+hb [5]> tab p1
+hb [6]> snapshot                     # 当前任务的独立 @n 引用
+hb [7]> task use "other"            # 切到另一任务；切回后 research 的 pN/@n 仍在
+hb [8]> task use "research"
+```
+
+`hb shell --task research` 或 `hb --task research shell` 可直接从指定空间启动。`task use`
+是 sticky 选择；命令行一次性 `hb --task other …` 不改变它。`task default` 回默认会话。
+shell 的 `let` 变量在所有任务间共享，只有当前标签、pN 和 @n 按任务隔离。
+
+已有用户标签用 `adopt <id前缀>` 显式接管并分配 pN；`release p1` 只交还、不关闭。
+`handoff "请完成登录"` 后，当前任务的普通浏览器命令会被拒绝并提示 `takeover`，shell
+本身不会退出。这是协作式控制标记，不是 CDP 安全边界。
+
+`finish` 关闭任务仍拥有的页面并删除空间；`finish --keep p2`（可重复）或 `--keep-all`
+保留结果页并交还用户。即使只剩最后一个标签也不会关闭浏览器。想保留 adopt 来的用户页，
+请先 release 或 finish 时显式 keep。`stop` 元命令仍会关闭本端口浏览器并清掉全部任务。
+
 ## 7. 错误、中断与容错
 
 - 每个单元以 `keep_going=True` 执行：**语法错 / 运行错都只打印，shell 继续**。
@@ -230,6 +293,7 @@ hb [1]> ```js
 | `exit` / `quit` / `:q` / `exit()` / `quit()` | 断开连接退出 |
 | `Ctrl+D` / `Ctrl+Z` | 同上 |
 | `help` / `?` | 打印 `hb` 全部子命令帮助 |
+| `help <子命令>` | 只看一个命令帮助，如 `help wait` / `help snapshot` |
 | `vars` | 查看当前 `.hb` 变量表（含 `argc` / `argv`） |
 | `reconnect` | 浏览器重启过后重连（`@n` 引用会失效，需重新 `find`） |
 | `headful`（别名 `head`） | 把当前无头实例换成本地有头窗口（重启本端口浏览器、恢复页面，`@n` 作废） |
@@ -294,7 +358,7 @@ echo "open example.com" | hb --headless shell
 3. **`let` 不做算术**：`let m = n + 1` 报错；需要计算请写 `.hb` 脚本或走 JS 围栏。
 4. **块必须用空行收尾**；忘了空行就会一直等在 `...>`（此时空行或 `Ctrl+C` 脱身）。
 5. **`elif`/`else` 要写在空行前**，空行之后是新单元。
-6. **页面跳转后 `@n` 失效**——重新 `find`；`reconnect` 之后同理。懒得写定位就 `pick` 点一下。
+6. **页面跳转后 `@n` 失效**——重新 `find` 或 `snapshot`；`reconnect` 之后同理。懒得写定位就 `pick` 点一下。
 7. **复杂逻辑别硬塞**：函数、文本处理、数据结构请写 `.hb` 脚本，shell 里用
    `run lib/login.hb "张三" 3` 调（子脚本变量隔离，通过 `${1}` / `${argc}` / `${argv}` 取参）。
    要先判元素在不在再决定调哪个脚本：`let ok = exists "#login-btn" 0` → `if not ok:` 里 `run …`

@@ -13,7 +13,8 @@ from random import uniform
 
 from ..settings import Settings
 from .._core.tools import wait_until
-from ..errors import WaitTimeoutError, NoRectError
+from .._functions.web import is_js_func
+from ..errors import ContextLostError, WaitTimeoutError, NoRectError
 
 
 class OriginWaiter(object):
@@ -102,6 +103,51 @@ class PageWaiter(OriginWaiter):
     def doc_loaded(self, timeout=None, raise_err=None):
         return self._loading(timeout=timeout, start=False, raise_err=raise_err)
 
+    def load_state(self, state='complete', timeout=None, raise_err=None):
+        """等待 document.readyState 到 interactive/complete；complete 也满足 interactive。"""
+        if state not in ('interactive', 'complete'):
+            raise ValueError("state 只能是 'interactive' 或 'complete'")
+
+        def do():
+            current = self._owner._js_ready_state
+            if current == 'complete' or (state == 'interactive' and current == 'interactive'):
+                return self._owner
+            return None
+
+        if timeout is None:
+            timeout = self._owner.timeout
+        err_txt = (f'等待失败：document.readyState={state}，超时 {timeout}'
+                   if raise_err is True or (Settings.raise_when_wait_failed and raise_err is None) else None)
+        r = wait_until(do, timeout=timeout, gap=.05, err_txt=err_txt)
+        return r if r is not None else False
+
+    def function(self, script, *args, timeout=None, raise_err=None, poll=.1):
+        """反复执行 JS，直到返回真值；返回该真值，超时按 wait 家族约定返回 False/抛错。
+
+        脚本写法与 run_js 相同（例如 ``return document.querySelector('#ok')``）。
+        导航造成的短暂上下文丢失会继续轮询，真正的 JS 异常仍立即抛出。
+        """
+        # 在页面侧判断真值，不能用 Python bool(value)：JS 的 [] / {} 也是真值。
+        # 数组而不是外层对象包返回值，是为了让 run_js 仍能递归还原其中的 Element。
+        source = script if is_js_func(script) else f'function(){{{script}}}'
+        wrapped = ('function(){const __hb_wait_fn=' + source + ';'
+                   'return Promise.resolve(__hb_wait_fn.apply(this,arguments))'
+                   '.then(function(v){return [Boolean(v),v];});}')
+
+        def do():
+            try:
+                truthy, value = self._owner.run_js(wrapped, *args)
+            except ContextLostError:
+                return None
+            return (True, value) if truthy else None
+
+        if timeout is None:
+            timeout = self._owner.timeout
+        err_txt = (f'等待失败：JS 条件未成真，超时 {timeout}'
+                   if raise_err is True or (Settings.raise_when_wait_failed and raise_err is None) else None)
+        r = wait_until(do, timeout=timeout, gap=poll, err_txt=err_txt)
+        return r[1] if r is not None else False
+
     def upload_paths_inputted(self, timeout=None):
         """等待 upload_files 设置的路径被文件选择框消费。"""
         def do():
@@ -156,23 +202,25 @@ class PageWaiter(OriginWaiter):
                 sleep(.2)
         return False if self._owner.states.has_alert else self._owner
 
-    def url_change(self, text, exclude=False, timeout=None, raise_err=None):
-        return self._owner if self._change('url', text, exclude, timeout, raise_err) else False
+    def url_change(self, text, exclude=False, timeout=None, raise_err=None, exact=False):
+        return self._owner if self._change('url', text, exclude, timeout, raise_err, exact) else False
 
-    def title_change(self, text, exclude=False, timeout=None, raise_err=None):
-        return self._owner if self._change('title', text, exclude, timeout, raise_err) else False
+    def title_change(self, text, exclude=False, timeout=None, raise_err=None, exact=False):
+        return self._owner if self._change('title', text, exclude, timeout, raise_err, exact) else False
 
-    def _change(self, arg, text, exclude=False, timeout=None, raise_err=None):
+    def _change(self, arg, text, exclude=False, timeout=None, raise_err=None, exact=False):
         if timeout is None:
             timeout = self._owner.timeout
         err_txt = (f'等待失败：{arg} 变化，超时 {timeout}'
                    if raise_err is True or (Settings.raise_when_wait_failed and raise_err is None) else None)
-        r = wait_until(self._do, timeout=timeout, err_txt=err_txt, arg=arg, text=text, exclude=exclude)
+        r = wait_until(self._do, timeout=timeout, err_txt=err_txt,
+                       arg=arg, text=text, exclude=exclude, exact=exact)
         return r if r is not None else False
 
-    def _do(self, arg, text, exclude):
+    def _do(self, arg, text, exclude, exact=False):
         v = self._owner._run_cdp('Target.getTargetInfo', targetId=self._owner._target_id)['targetInfo'][arg]
-        return True if (not exclude and text in v) or (exclude and text not in v) else None
+        matched = v == text if exact else text in v
+        return True if matched != exclude else None
 
     def _loading(self, timeout=None, start=True, gap=.01, raise_err=None):
         def do():
@@ -295,9 +343,10 @@ class FrameWaiter(PageWaiter, ElementWaiter):
     def _timeout(self):
         return self._owner.timeout
 
-    def _do(self, arg, text, exclude):
+    def _do(self, arg, text, exclude, exact=False):
         v = get_frame_url(self._owner) if arg == 'url' else get_frame_title(self._owner)
-        return True if (not exclude and text in v) or (exclude and text not in v) else None
+        matched = v == text if exact else text in v
+        return True if matched != exclude else None
 
 
 def wait_mission(browser, tid, timeout):

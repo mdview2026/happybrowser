@@ -347,6 +347,9 @@ def run_shell(ap, args, explicit=()):
     mode = '（无头实例，看不到窗口）' if headless else ''
     print(f'hb shell（happybrowser {cli.__version__}）：已连接 127.0.0.1:{ctx.port}{mode}')
     print(f'当前标签页：{tab_desc}')
+    if ctx.task:
+        print(f"当前任务：{ctx.task}（{ctx.state.get('status', 'active')}；"
+              f"页面 {', '.join((ctx.state.get('pages') or {}).keys()) or '无'}）")
     if headless:
         print('提示：想要看得见的窗口就输入 headful（自动换成本地有头实例）；'
               '输入 stop 可关掉这只浏览器并退出 shell。')
@@ -358,7 +361,8 @@ def run_shell(ap, args, explicit=()):
     count = 0
     try:
         while True:
-            prompt = '   ...> ' if reader.buffer else f'hb [{count + 1}]> '
+            prompt = ('   ...> ' if reader.buffer else
+                      f"hb:{ctx.task} [{count + 1}]> " if ctx.task else f'hb [{count + 1}]> ')
             try:
                 line = _read_line(prompt, editor)
             except EOFError:
