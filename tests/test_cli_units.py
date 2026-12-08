@@ -56,3 +56,17 @@ def test_parse_keys(text, expected):
 def test_parse_keys_bad_modifier(text):
     with pytest.raises(_CliError):
         _parse_keys(text)
+
+
+def test_pick_mode_parsing_and_hbscript_quoting():
+    """`pick parent` 在 .hb / shell 里要写成 `pick "parent"` 或 `pick --parent`（裸词是变量）。"""
+    from happybrowser.cli import _build_parser
+    from happybrowser.hbscript import parse_script
+
+    ap = _build_parser()
+    assert ap.parse_args(['pick', 'parent']).mode == 'parent'
+    assert ap.parse_args(['pick', '--parent']).parent is True
+    assert ap.parse_args(['pick']).mode is None
+    # .hb 里：裸 parent 会被当变量（未定义 → 报错），加引号/用开关都正常
+    script = parse_script('pick parent\n')
+    assert script.commands[0].tokens == ['pick', 'parent']

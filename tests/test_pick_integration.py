@@ -6,6 +6,7 @@
 
 没装 Chromium 系浏览器时整模块跳过；临时实例 auto_port + headless，绝不碰 9222。
 """
+import json
 import subprocess
 import sys
 import tempfile
@@ -67,11 +68,11 @@ def page(browser):
     Path(path).unlink(missing_ok=True)
 
 
-def _run_pick(page, click_js, wait=20, extra=()):
-    """在子进程里跑 hb pick，等点选器装上后替人点一下，返回 (退出码, stdout, stderr)。"""
+def _run_pick(page, click_js, wait=20, extra=(), after=()):
+    """在子进程里跑 hb pick（after 可放 parent 等模式），等点选器装上后替人点，返回 (码, out, err)。"""
     tab, port = page
     cmd = [sys.executable, '-m', 'happybrowser.cli', '--port', str(port), *extra,
-           'pick', '--wait', str(wait)]
+           'pick', *after, '--wait', str(wait)]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             text=True, encoding='utf-8')
     try:
@@ -137,6 +138,33 @@ def test_pick_json_output(page):
     cmds = [c for item in data['locators'] for c in item['commands']]
     assert 'find "#kw"' in cmds
     assert all(item['verified'] for item in data['locators'])
+
+def test_pick_parent_two_clicks_common(page):
+    """hb pick parent：依次点两个元素 → 返回最近共同父元素（结果存 @1）。"""
+    code, out, err = _run_pick(
+        page,
+        "document.querySelector('#kw').click();"
+        "document.querySelector('.btn.primary').click(); return 1;",
+        extra=('--json',), after=('parent',))
+    assert code == 0, (out, err)
+    data = json.loads(out)
+    assert data['common']['selector'] == 'form#login-form'
+    assert data['up'] == {'a': 1, 'b': 1}
+    assert (data['a']['tag'], data['b']['tag']) == ('input', 'button')
+    assert '请依次点击两个元素' in err
+
+
+def test_pick_parent_same_element_twice(page):
+    """同一个元素点了两次：共同父元素就是它自己（level 0），不报错。"""
+    code, out, err = _run_pick(
+        page,
+        "document.querySelector('#kw').click();"
+        "document.querySelector('#kw').click(); return 1;",
+        extra=('--json',), after=('parent',))
+    assert code == 0, (out, err)
+    data = json.loads(out)
+    assert data['common']['selector'] == 'input#kw' and data['up'] == {'a': 0, 'b': 0}
+
 
 def test_pick_survives_navigation(page):
     """点选过程中页面跳转（用户点了链接 / SPA 换文档）：监听要跟着新文档补装上，

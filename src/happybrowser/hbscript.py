@@ -35,6 +35,15 @@
                                        子脚本用 ${1}/${2}…、${argc}、${argv} 取参
                                        变量隔离；相对路径相对调用脚本所在目录
 
+    let ok = exists "#login-btn" 1   ← 元素是否存在（布尔变量，供 if 判断）
+                                       命中即缓存 @1…（后续 click @1 可用）
+    if not ok: run lib/login.hb      ← 不存在就调另一个脚本；定位符同 find
+
+    let x = @1                       ← 引用也能存成变量（值是 "@1"）
+    click x                          ← 当目标用；引用链写 find "${x} >> .price"
+    x                                ← 单行裸变量 = 回显值（同 echo ${x}）
+    @1                               ← 单行裸引用 = 回显它是谁（只读，不动 @n 缓存）
+
     ```js                            ← 围栏块（Markdown 风格）：整段原文交给 js
     const q = document.querySelector('#kw');   # ' " ${} # 全是字面，可多行、免引号
     q.value = hb.kw;                          ← .hb 变量以 hb 对象注入（hb.kw / hb['1']）

@@ -1,24 +1,43 @@
 # -*- coding: utf-8 -*-
 """`.hb` 解释器单测（无浏览器）：只用内建命令（let/echo/sleep/log/assert/if/loop/for）与 ```js 围栏块
 （tab 用桩记录 run_js 收到的脚本），ap 传 None（不会走到 argparse 分发）。"""
+import pytest
+
+from happybrowser import cli
 from happybrowser.cli import _exec_script
 from happybrowser.errors import JavaScriptError
 from happybrowser.hbscript import parse_script
 
 
+@pytest.fixture(autouse=True)
+def _no_state_file(monkeypatch):
+    """exists 命中会 _save_refs（真实环境写端口状态文件）——单测里换成内存桩。"""
+    monkeypatch.setattr(cli, '_save_refs', lambda ctx, eles: None)
+
+
 class _Ctx:
     json = False
+    timeout = 5          # 与 hb 命令行 --timeout 默认值一致（exists 省略秒数时用它）
 
     def __init__(self, tab=None):
         self.tab = tab
 
 
 class _Tab:
-    """tab 桩：记录 run_js 收到的 (脚本, 参数)，可预设返回值 / 抛出的 JS 错误。"""
+    """tab 桩：记录 run_js 收到的 (脚本, 参数)，可预设返回值 / 抛出的 JS 错误。
 
-    def __init__(self, result=None, error=None):
+    matches 模拟 find/eles：{定位符: [元素…]}，查询记录进 queries（含 timeout）。
+    """
+
+    def __init__(self, result=None, error=None, matches=None):
         self.calls = []
         self.result, self.error = result, error
+        self.matches = dict(matches or {})
+        self.queries = []
+
+    def eles(self, locator, timeout=None):
+        self.queries.append((locator, timeout))
+        return list(self.matches.get(locator, []))
 
     def run_js(self, script, *args, timeout=None):
         self.calls.append((script, args))
@@ -415,3 +434,136 @@ def test_js_block_top_level_await_wrapped_async(capsys):
     tab2 = _Tab(result='ok')
     run(capsys, '```js\nreturn 1\n```\n', tab=tab2)
     assert tab2.calls[0][0].startswith('function(){')
+
+
+def test_exists_true_branch_skips_script(capsys, tmp_path):
+    """`let ok = exists …` 为真 → if 分支不进（不 run 子脚本）。"""
+    sub = tmp_path / 'login.hb'
+    sub.write_text('echo 走了登录脚本\n', encoding='utf-8')
+    tab = _Tab(matches={'div && .login-btn': [object()]})
+    code, out, err = run(capsys, f'''
+let 已登录 = exists "div && .login-btn" 0
+if 已登录:
+    echo 已登录，跳过
+else:
+    run "{sub}"
+''', tab=tab)
+    assert code == 0, err
+    assert out == ['已登录，跳过']
+    assert tab.queries == [('div && .login-btn', 0.0)]
+
+
+def test_exists_false_calls_script(capsys, tmp_path):
+    """元素不存在 → 变量为 false → run 别一个 .hb。"""
+    sub = tmp_path / 'login.hb'
+    sub.write_text('echo 走了登录脚本\n', encoding='utf-8')
+    tab = _Tab()
+    code, out, err = run(capsys, f'''
+let 已登录 = exists "div && .login-btn" 0
+if 已登录:
+    echo 已登录，跳过
+else:
+    info 未登录，去登录
+    run "{sub}"
+''', tab=tab)
+    assert code == 0, err
+    assert out == ['走了登录脚本']
+    assert '未登录，去登录' in err
+
+
+def test_exists_locator_interpolation_and_default_timeout(capsys):
+    """定位符可 ${} 插值；省略秒数时用当前 --timeout（ctx.timeout 默认 5）。"""
+    tab = _Tab(matches={'#kw': [object()]})
+    code, out, err = run(capsys, 'let sel = "#kw"\n'
+                                 'let ok = exists "${sel}"\n'
+                                 'if ok: echo 有 ${sel}\n', tab=tab)
+    assert code == 0, err
+    assert out == ['有 #kw']
+    assert tab.queries == [('#kw', 5)]
+
+
+def test_exists_real_error_is_not_false(capsys):
+    """真实错误（定位符非法）照常报错，不会被当成「不存在」。"""
+    from happybrowser.errors import LocatorError
+
+    class _BadTab(_Tab):
+        def eles(self, locator, timeout=None):
+            raise LocatorError('非法定位符：div[')
+
+    code, out, err = run(capsys, 'let ok = exists "div[" 0\nif ok: echo yes\n', tab=_BadTab())
+    assert code == 1 and out == []
+    assert '非法定位符' in err
+
+
+def test_exists_bad_syntax(capsys):
+    code, _, err = run(capsys, 'let ok = exists\n', tab=_Tab())
+    assert code == 1 and 'exists 需要定位符' in err
+    code, _, err = run(capsys, 'let ok = exists "#a" 1 2\n', tab=_Tab())
+    assert code == 1 and 'exists 用法' in err
+    code, _, err = run(capsys, 'let ok = exists "#a" abc\n', tab=_Tab())
+    assert code == 1 and '超时秒数不合法' in err
+
+
+def test_exists_hit_caches_refs(capsys, monkeypatch):
+    """命中 → 匹配结果缓存成 @1…（顺序同 find），if 里直接 click @1。"""
+    saved = []
+    monkeypatch.setattr(cli, '_save_refs', lambda ctx, eles: saved.append(list(eles)))
+    first, second = object(), object()
+    tab = _Tab(matches={'li && .row': [first, second]})
+    code, out, err = run(capsys, 'let ok = exists "li && .row" 0\n'
+                                 'if ok: echo 命中\n', tab=tab)
+    assert code == 0, err
+    assert out == ['命中']
+    assert saved == [[first, second]]
+
+
+def test_exists_miss_keeps_prev_refs(capsys, monkeypatch):
+    """未命中不动已有引用（exists 是探测；清引用是 find/pick/open 的事）。"""
+    calls = []
+    monkeypatch.setattr(cli, '_save_refs', lambda ctx, eles: calls.append(list(eles)))
+    code, out, err = run(capsys, 'let ok = exists "#nope" 0\n'
+                                 'if not ok: echo 没找到\n', tab=_Tab())
+    assert code == 0, err
+    assert out == ['没找到']
+    assert calls == []
+
+
+def test_bare_variable_line_prints_value(capsys):
+    """单行裸变量 = 回显值（IPython 习惯）；let x = @1 后敲 x 就能看到 @1。"""
+    code, out, err = run(capsys, 'let x = @1\n'
+                                 'x\n'
+                                 'let n = 3\n'
+                                 'n\n'
+                                 'let items = ["a", "b"]\n'
+                                 'items\n'
+                                 'let ok = false\n'
+                                 'ok\n'
+                                 'echo ${x}\n', tab=_Tab())
+    assert code == 0, err
+    assert out == ['@1', '3', "['a', 'b']", 'False', '@1']
+
+
+def test_stored_ref_usable_as_command_arg():
+    """变量里存 @1 之后，可以当目标（click x → click @1），也能 ${x} 拼引用链。"""
+    from happybrowser.cli import _render_line
+
+    click = parse_script("click x" + chr(10)).commands[0]
+    assert _render_line(click, {'x': '@1'}) == ['click', '@1']
+    find = parse_script('text "${x} >> .price"' + chr(10)).commands[0]
+    assert _render_line(find, {'x': '@1'}) == ['text', '@1 >> .price']
+
+
+
+def test_bare_ref_lines_recognized():
+    """单行 @n / @n 链是「回显目标」，其余以 @ 开头的定位符仍走正常子命令分发。"""
+    from happybrowser.cli import _bare_ref_target
+
+    def parse(line):
+        return _bare_ref_target(parse_script(line + chr(10)).commands[0])
+
+    assert parse('@1') == ('@1', [])
+    assert parse('@1 parent(2)') == ('@1 parent(2)', [])
+    assert parse('@1 >> .price') == ('@1 >> .price', [])   # 链里的裸词按字面拼接
+    assert parse('@1 --json') == ('@1', ['--json'])
+    assert parse('@data-testid=foo') == (None, [])          # 定位符，不是引用
+    assert parse('@1 --timeout 2') == (None, [])            # 带别的开关 → 交给子命令

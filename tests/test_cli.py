@@ -3,6 +3,7 @@
 覆盖：无参显示帮助/open/find(@n 引用)/input/click/text/attr/js/shot/--json 前后位置/引用失效/explain。"""
 import http.server
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -38,6 +39,7 @@ HTML = '''<!DOCTYPE html><html><head><title>hb-cli 测试页</title></head><body
 <option value="bj">北京</option><option value="sh">上海</option>
 </select>
 <div id="keys" tabindex="0" onkeydown="if(event.key==='ArrowDown')document.getElementById('out').textContent='moved'+(event.ctrlKey?' ctrl':'')"></div>
+<div id="panel" class="layout css-1q2w3e active"><span id="deep" class="probe ng-star-inserted">深</span></div>
 <iframe id="frm" src="frame.html" title="inner"></iframe>
 <iframe id="xfrm" src="http://localhost:__PORT__/x.html" title="cross"></iframe>
 </body></html>'''
@@ -178,6 +180,89 @@ def test_hl_all_and_errors(port, server):
     hb(port, 'nohl')
     hb(port, 'hl', '#nope', expect_fail=True)  # 未找到 → 错误退出
     assert json.loads(hb(port, 'nohl', '--json'))['cleared'] == 0  # 无高亮时不报错
+
+
+def test_parents_chain(port, server):
+    """hb parents：只报 tag / 稳定 id / 稳定 class；省略目标 = @1。"""
+    hb(port, 'open', server)
+    hb(port, 'find', '#deep')
+    out = json.loads(hb(port, 'parents', '--json'))
+    # 自身 → div#panel（css-1q2w3e / active 是动态/状态类，滤掉）→ body → html
+    assert [n['level'] for n in out] == [0, 1, 2, 3]
+    assert [n['tag'] for n in out] == ['span', 'div', 'body', 'html']
+    assert out[0] == {'level': 0, 'tag': 'span', 'id': 'deep',
+                      'classes': ['probe'], 'selector': 'span#deep.probe'}
+    assert out[1]['selector'] == 'div#panel.layout'
+    assert out[2]['selector'] == 'body' and out[3]['selector'] == 'html'
+    # 人读格式：首行是自身，之后 parent(1)…
+    text = hb(port, 'parents', '#deep')
+    assert text.splitlines()[0].startswith('#deep') and 'span#deep.probe' in text
+    assert 'parent(1)' in text and 'div#panel.layout' in text
+    # 定位符目标同样可用；找不到时明确报错
+    assert 'parent(1)' in hb(port, 'parents', 'span && .probe')
+    hb(port, 'parents', '#nope', expect_fail=True)
+
+
+def test_common_ancestor(port, server):
+    """hb common：两个目标的最近共同父元素（结果存 @1，可继续 @1 >> …）。"""
+    hb(port, 'open', server)
+    out = json.loads(hb(port, 'common', 'h3 && owntext*="Card A"',
+                        'button && text*=buy-A', '--json'))
+    assert out['common']['selector'] == 'div#c1.card'
+    assert out['up'] == {'a': 1, 'b': 1}
+    assert out['a']['tag'] == 'h3' and out['b']['tag'] == 'button'
+    assert hb(port, 'text', '@1 >> button && .buy') == 'buy-A'   # @1 = 共同父元素
+    # a 包含 b → 共同祖先就是 a 本身（level 0）
+    out = json.loads(hb(port, 'common', '#c1', 'button && text*=buy-A', '--json'))
+    assert out['common']['selector'] == 'div#c1.card' and out['up'] == {'a': 0, 'b': 1}
+    # 人读格式：common 行带距离说明
+    text = hb(port, 'common', '#c2', 'button && text*=buy-B')
+    assert 'common' in text and 'div#c2.card' in text and '距 b' in text
+    hb(port, 'common', '#nope', '#q', expect_fail=True)
+
+
+def test_bare_ref_and_variable_echo(port, server):
+    """单行裸 @1 / 裸变量 = 回显（IPython 习惯），不用非得 echo ${x}。"""
+    hb(port, 'open', server)
+    hb(port, 'find', '#q')
+    out = hb(port, '-e', 'let x = @1', '-e', 'x', '-e', '@1').splitlines()
+    assert out[0] == '@1'                     # 变量回显
+    assert out[1].startswith('@1  <input>') and "id='q'" in out[1]   # 引用回显
+    # 裸引用链直接看：@1 parent
+    assert hb(port, '-e', '@1 parent').startswith('@1 parent  <body>')
+
+
+def _run_shell(port, args, stdin, timeout=90):
+    """非 TTY 跑 hb shell（stdin 喂命令），返回 CompletedProcess。"""
+    exe = Path(sys.executable).parent / 'hb.exe'
+    return subprocess.run([str(exe), '--port', str(port), 'shell', *args], check=False,
+                          input=stdin, capture_output=True, text=True, encoding='utf-8',
+                          timeout=timeout, env={**os.environ, 'HB_NO_HISTORY': '1'})
+
+
+def test_shell_preload_script(port, server, tmp_path):
+    """hb shell flow.hb：同 ipython -i —— 先执行脚本（变量/@1 保留）再进交互。"""
+    pre = tmp_path / 'flow.hb'
+    pre.write_text(chr(10).join([f'open {server}', 'let who = "${1}"', 'find "#q"', '']),
+                   encoding='utf-8')
+    r = _run_shell(port, [str(pre), '张三'], chr(10).join(['vars', '@1', 'who', 'exit', '']))
+    assert r.returncode == 0, r.stderr
+    assert '已预加载 flow.hb' in r.stdout
+    assert "who = '张三'" in r.stdout and 'argc = 1' in r.stdout
+    assert '@1  <input>' in r.stdout          # 预加载里的 find 结果还在
+    assert '张三' in r.stdout.split('vars')[-1]   # 交互里继续用变量
+
+
+def test_shell_preload_stops_on_error(port, server, tmp_path):
+    """预加载中途出错：停下来、照样进 shell，出错前的变量保留，失败计数不带走。"""
+    pre = tmp_path / 'bad.hb'
+    pre.write_text(chr(10).join([f'open {server}', 'let ok = "先执行的"', 'let x = nope',
+                                 'let y = "没执行"', '']), encoding='utf-8')
+    r = _run_shell(port, [str(pre)], chr(10).join(['vars', 'exit', '']))
+    assert r.returncode == 0, r.stderr
+    assert '中途出错' in r.stderr and '变量未定义' in r.stderr
+    assert "ok = '先执行的'" in r.stdout
+    assert '没执行' not in r.stdout
 
 
 def test_no_args_shows_help():

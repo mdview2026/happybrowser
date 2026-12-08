@@ -148,6 +148,44 @@ def _offer_headful(ctx):
     return _switch_headful(ctx)
 
 
+def _read_preload(path):
+    """读预加载脚本（shell 的 ipython -i 位置参数）。语法/读取错误直接退出，不静默。"""
+    try:
+        text = Path(path).read_text(encoding='utf-8-sig')
+    except OSError as e:
+        cli._fail(f'预加载脚本读取失败：{e}')
+    try:
+        script = parse_script(text)
+    except ScriptError as e:
+        cli._fail(f'{path}：{e}')
+    script.path = path
+    return script
+
+
+def _run_preload(ctx, ap, exec_args, env, script):
+    """在 shell 自己的 env 里跑预加载脚本：变量 / @n 留下，出错即停（同 ipython -i）后进交互。"""
+    path = Path(script.path)
+    name = path.name
+    saved = (env.name, env.base_dir)
+    env.name, env.base_dir = name, path.resolve().parent
+    args = argparse.Namespace(keep_going=False, echo=exec_args.echo)   # 出错就停，好定位
+    try:
+        cli._exec_stmts(ctx, ap, script.commands, args, env)
+    except cli._AbortScript:
+        print(f'（预加载 {name} 中途出错，已停下来进 shell；出错前执行的变量/引用都还在）',
+              file=sys.stderr)
+    finally:
+        failed, env.failures = env.failures, 0     # 预加载的失败不污染 shell 的计数
+        env.name, env.base_dir = saved
+    if failed:
+        print(f'（预加载里有 {failed} 条失败：断言/error）', file=sys.stderr)
+    refs = len(ctx.state.get('refs') or [])
+    variables = [k for k in env.variables
+                 if k not in ('argc', 'argv') and not k.isdigit()]
+    print(f'已预加载 {name}：变量 {len(variables)} 个，引用 {refs} 条'
+          f'（敲 vars / 变量名 / @1 直接看）')
+
+
 def _exec_cell(ctx, ap, exec_args, env, text):
     """执行一个单元：语法错/运行错都打印后继续，绝不打断 shell（keep_going 恒真）。"""
     try:
@@ -279,9 +317,16 @@ def _read_line(prompt, editor=None):
     return editor.read(prompt) if editor is not None else input(prompt)
 
 
-def run_shell(ap, args):
-    """hb shell 入口：连接一次浏览器，然后循环「读单元 → 执行」直到退出。"""
-    ctx = cli._new_ctx(args)
+def run_shell(ap, args, explicit=()):
+    """hb shell 入口：连接一次浏览器，然后循环「读单元 → 执行」直到退出。
+
+    `hb shell flow.hb` 像 `ipython -i flow.py`：先执行脚本（同一个 env，变量 / @n 引用
+    都留在 shell 里），再进交互。`#!` 头行的 --port/--timeout/--headless 照常生效。
+    """
+    ctx = cli._new_ctx(args, explicit)
+    preload = _read_preload(args.file) if getattr(args, 'file', None) else None
+    if preload is not None:
+        cli._apply_header(ap, preload, ctx, args.file)   # 先应用 #! 头行，再按它连接
     cli._connect(ctx)
     explicit_headless = bool(getattr(args, 'headless', False))
     if _is_headless(ctx) and not explicit_headless:   # 默认要「看得见的窗口」：先问一句
@@ -289,7 +334,7 @@ def run_shell(ap, args):
     history = _load_history()
     readline = _init_readline(history)
     editor = None if readline is not None or not _lineedit.usable() else _lineedit.Editor(history)
-    env = cli._ScriptEnv()
+    env = cli._ScriptEnv(getattr(args, 'script_args', None))
     exec_args = argparse.Namespace(keep_going=True, echo=getattr(args, 'echo', False))
     if ctx.tab is None:
         tab_desc = '（无标签页）'
@@ -307,6 +352,8 @@ def run_shell(ap, args):
               '输入 stop 可关掉这只浏览器并退出 shell。')
     print('输入 exit 或 Ctrl+D/Z 退出；help 查看命令；方向键上下翻历史，hist 看历史；'
           'if/loop/for/```js 多行输入，空行结束块。')
+    if preload is not None:
+        _run_preload(ctx, ap, exec_args, env, preload)
     reader = _CellReader()
     count = 0
     try:
@@ -340,6 +387,8 @@ def run_shell(ap, args):
                 continue
             if meta == 'vars':
                 for name, value in env.variables.items():
+                    if name.isdigit():       # ${1}/${2} 位置参数：只看 argv 就够了
+                        continue
                     print(f'{name} = {value!r}')
                 continue
             if meta == 'reconnect':

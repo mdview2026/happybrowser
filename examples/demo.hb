@@ -51,6 +51,15 @@ else:
 
 if site == https://example.com: debug 冒号后同行内联也可以   # 含 :// 的裸词不可能是变量，自动当字符串
 
+# ---------- 4b. 判断元素是否存在 ----------
+# find 找不到只打「未找到」不报错，所以条件判断用 exists（定位符同 find）
+let has_svg = exists "svg" 0          # 0 = 只查一次；省略秒数则用 --timeout
+# 命中时 @1 就是它的结果：if has_svg: hl @1（未命中不动已有引用）
+if not has_svg:
+    debug 页面没有 svg，可以 run fallback.hb 之类的兜底脚本
+else:
+    info 页面有 svg
+
 # ---------- 5. 循环 ----------
 loop rounds:                          # 固定次数（次数也可以是变量），${i} 是 1 起的计数
     info 第 ${i} 轮复查

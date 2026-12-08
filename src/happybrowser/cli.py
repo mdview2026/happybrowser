@@ -9,12 +9,16 @@
     hb find "css=div.item > a"            # 显式 CSS 旁路（组合符/:has/:nth-child 等 DSL 写不出的）
     hb text "@2 >> .price"              # 在第 2 个匹配里继续找（>> 后代，> 直接子元素）
     hb attr "@2 parent" id              # 方向轴：parent / next / prev；next(2)、next(.btn) 也行
+    hb parents "@1"                     # 祖先链：自身+所有父级，只报 tag / 稳定 id / 稳定 class
+    hb common "@1" "@2"                 # 两个目标的最近共同父元素（结果存 @1，接着 @1 >> … 用）
     hb click "@1"                        # 按引用点击（也可直接 hb click "#kw"）
     hb input "@1" "关键词"               # 清空后输入
     hb press "@1" Enter                  # 按键：Enter / Tab / Escape / ArrowDown / ctrl+a …
     hb select "#city" "上海" --by value    # 下拉框选择（默认按选项文本；--by value / --by index）
     hb text "#result"                    # 读文本；attr/html/js/shot 同理
     hb pick                              # 在浏览器里点元素 → 多种定位写法，并存成 @1
+    hb pick parent                       # 依次点两个元素 → 它们的最近共同父元素（存 @1）
+    hb pick --parent                     # 同上；.hb 脚本 / hb shell 里裸词是变量，用这个免加引号
     hb pick --wait 120                   # 等多一点时间再点（默认 60 秒）
     hb hl / hb hl "@1"                   # 高亮（无参=高亮 find 缓存的所有引用；nohl 取消）
     hb tabs / hb tab <id前缀>            # 标签页列表与切换
@@ -22,6 +26,7 @@
     hb run flow.hb                       # 执行 .hb 脚本（等价简写 hb flow.hb）
     hb -e "open https://a.com" -e "find '#q'"   # 代码直接当参数执行（可重复 -e 拼行）
     hb shell                             # IPython 风格交互 shell：单进程长连接
+    hb shell flow.hb 张三                # 同 ipython -i：先跑 flow.hb（变量/@n 保留）再进交互
     hb stop                              # 关闭端口上的浏览器（含之前 --headless 起的无头实例）
     hb                                   # 不带参数：打印帮助后退出（退出码 0）
 
@@ -98,6 +103,51 @@ def _out(ctx, obj, text):
         print(json.dumps(obj, ensure_ascii=False))
     elif text:
         print(text)
+
+
+def _bare_ref_target(cmd):
+    """整行是不是「裸引用」？是 → (目标串, 附带的 --json 等开关)。
+
+    只对 @n 开头的行生效：`@1`、`@1 parent`、`@1 >> .price` 都按**字面**拼接回目标串
+    （不再当变量解析，省得写 `@1 >> "span"`）；带其它开关（除 --json）就不算裸引用。
+    返回 (None, []) 表示交给正常子命令分发。
+    """
+    body, flags = [], []
+    for text in cmd.tokens[1:]:
+        if text.startswith('--'):
+            if text != '--json':
+                return None, []
+            flags.append(text)
+        else:
+            body.append(text)
+    target = ' '.join([cmd.tokens[0]] + body)
+    try:
+        return (target, flags) if _parse_ref_chain(target) else (None, [])
+    except _CliError as e:
+        if len(body) == 0:
+            return None, []      # 形如 @abc：不是引用，交给子命令去报错
+        _fail(str(e))
+
+
+def _echo_ref(ctx, target):
+    """单行 @n / @n 链 = 回显目标元素摘要（只读：不动 @n 缓存，同 IPython 看值）。"""
+    ele, err = _revive_target(ctx, target)
+    if err:
+        _fail(err)
+    if ele is None:   # @n 复活不了（页面跳转等）：给明确原因
+        _fail(f'引用 {target} 不存在（页面跳转后 @n 会失效，重新 find/pick）')
+    info = _ele_brief(ele)
+    id_part = f" id={info['id']!r}" if info['id'] else ''
+    _out(ctx, {'target': target, **info},
+         f"{target}  <{info['tag']}>{id_part}  {info['text']}")
+
+
+def _out_plain(ctx, value):
+    """裸变量回显：人读用 str()（@1 / 3 / ['a', 'b']），--json 用原生值。"""
+    if ctx.json:
+        print(json.dumps(value, ensure_ascii=False))
+    else:
+        print(value)
 
 
 def _fail(msg, code=1):
@@ -304,14 +354,18 @@ def _revive_target(ctx, target):
     return ele, None
 
 
-def _find_matches(ctx, locator):
-    """find 的目标 → (eles, err)；支持在 @n 引用作用域里继续查找。"""
+def _find_matches(ctx, locator, timeout=None):
+    """find 的目标 → (eles, err)；支持在 @n 引用作用域里继续查找。
+
+    timeout 省略时用当前 --timeout（`let ok = exists …` 会传入自己的探测超时）。
+    """
+    timeout = ctx.timeout if timeout is None else timeout
     try:
         chain = _parse_ref_chain(locator)
     except _CliError as e:
         return [], str(e)
     if chain is None:
-        return list(ctx.tab.eles(locator, timeout=ctx.timeout)), None
+        return list(ctx.tab.eles(locator, timeout=timeout)), None
     ref, steps = chain
     ele, err = _revive_ref(ctx, ref)
     if err:
@@ -322,19 +376,19 @@ def _find_matches(ctx, locator):
         return [ele], None
     for kind, arg in steps[:-1]:
         try:
-            ele = _ref_step(ele, kind, arg, ctx.timeout)
+            ele = _ref_step(ele, kind, arg, timeout)
         except BaseError as e:
             return [], f'{locator}：{e}'
         if isinstance(ele, NoneElement):
-            return [], f'未找到：{locator}（timeout={ctx.timeout}s）'
+            return [], f'未找到：{locator}（timeout={timeout}s）'
     kind, arg = steps[-1]
     try:
         if kind in _AXIS_NAMES:
-            ele = _ref_step(ele, kind, arg, ctx.timeout)
+            ele = _ref_step(ele, kind, arg, timeout)
             if isinstance(ele, NoneElement):
-                return [], f'未找到：{locator}（timeout={ctx.timeout}s）'
+                return [], f'未找到：{locator}（timeout={timeout}s）'
             return [ele], None
-        eles = ele.eles(arg, timeout=ctx.timeout) if kind == '>>' else ele.children(arg, timeout=ctx.timeout)
+        eles = ele.eles(arg, timeout=timeout) if kind == '>>' else ele.children(arg, timeout=timeout)
     except BaseError as e:
         return [], f'{locator}：{e}'
     return list(eles), None
@@ -493,6 +547,172 @@ def cmd_attr(ctx, a):
 def cmd_html(ctx, a):
     html = _resolve(ctx, a.target, 'html').html
     _out(ctx, {'html': html}, html)
+
+
+# 祖先链在页面侧走一遍 parentElement；稳定 id/class 判定复用 pick/录制器的 locator.js
+_PARENTS_JS = r'''
+function () {
+  var L = window.HbLocator, out = [], n = this, level = 0;
+  while (n && n.nodeType === 1) {
+    var tag = (n.localName || n.tagName || '').toLowerCase();
+    var id = '';
+    try { id = (n.id && (!L || L.isStableId(n.id))) ? n.id : ''; }
+    catch (e) { id = n.id || ''; }
+    var cls = [], raw = n.getAttribute('class') || '';
+    raw.split(/\s+/).forEach(function (c) {
+      if (!c || cls.indexOf(c) >= 0) return;
+      var ok = true;
+      try { ok = !L || L.isStableClass(c); } catch (e) {}
+      if (ok) cls.push(c);
+    });
+    out.push({level: level++, tag: tag, id: id, classes: cls});
+    if (tag === 'html') break;
+    n = n.parentElement;
+  }
+  return out;
+}
+'''
+
+
+def _ensure_locator(ctx):
+    """确保当前页有**当前版本**的 HbLocator（稳定 id/class 规则与 pick / 录制器同源）。
+
+    用 locator.js 的指纹比对 window.__hbLocatorVer：页面里残留旧副本（改过文件、
+    上一个 hb 进程注入的）也会重装，免得规则更新后旧页面继续用老判断。
+    """
+    from .picker import _locator_source, locator_fingerprint   # picker 反过来要用 cli 的工具
+    try:
+        if ctx.tab.run_js(f'return window.__hbLocatorVer === {json.dumps(locator_fingerprint())}'):
+            return
+    except BaseError:
+        pass
+    ctx.tab.run_js(_locator_source())
+
+
+def _selector_of(node):
+    """节点 → tag#stable-id.stable-class… 简写（只用于展示，动态 id/class 已滤掉）。"""
+    s = node.get('tag') or ''
+    if node.get('id'):
+        s += '#' + node['id']
+    for c in node.get('classes') or []:
+        s += '.' + c
+    return s
+
+
+# 最近的共同祖先：在页面侧用 contains() 比较（元素边界用 === / contains，不走 DOM 路径）
+_COMMON_JS = r'''
+function (other) {
+  var a = this, b = other, L = window.HbLocator;
+  if (!a || !b || !a.contains || !b.contains) return null;
+  function info(el, lv) {
+    var tag = (el.localName || el.tagName || '').toLowerCase();
+    var id = '';
+    try { id = (el.id && (!L || L.isStableId(el.id))) ? el.id : ''; }
+    catch (e) { id = el.id || ''; }
+    var cls = [], raw = el.getAttribute('class') || '';
+    raw.split(/\s+/).forEach(function (c) {
+      if (!c || cls.indexOf(c) >= 0) return;
+      var ok = true;
+      try { ok = !L || L.isStableClass(c); } catch (e) {}
+      if (ok) cls.push(c);
+    });
+    return {level: lv, tag: tag, id: id, classes: cls};
+  }
+  var n = a, level = 0;
+  while (n && n.nodeType === 1) {
+    if (n === b || n.contains(b)) break;
+    n = n.parentElement;
+    level++;
+  }
+  if (!n) return null;
+  var chain = [], m = a, lv = 0;
+  while (m && m.nodeType === 1) {
+    chain.push(info(m, lv));
+    if (m === n) break;
+    m = m.parentElement;
+    lv++;
+  }
+  var up_b = -1, k = 0;
+  for (var q = b; q && q.nodeType === 1; q = q.parentElement, k++) {
+    if (q === n) { up_b = k; break; }
+  }
+  return {level: level, up_b: up_b, chain: chain, b: info(b, 0)};
+}
+'''
+
+
+def _common_data(ctx, ele_a, ele_b):
+    """两个元素 → 最近共同祖先的数据（含各自 tag / 稳定 id / 稳定 class 与距离）。
+
+    结果同时缓存成 @1（便于接着 `@1 >> …` 限定范围）。分开成函数是给 `hb pick parent`
+    （点两个元素）复用——那条路径没有定位符可传，只拿到两个元素。
+    """
+    _ensure_locator(ctx)
+    try:
+        r = ele_a._run_js(_COMMON_JS, ele_b)
+    except BaseError as e:
+        _fail(f'求共同父元素失败：{e}')
+    if not r:
+        _fail('两个目标没有共同父元素（是否分属不同文档：shadow DOM / iframe？）')
+    chain = r.get('chain') or []
+    if not chain:
+        _fail('取不到祖先链（元素可能已脱离文档）')
+    for node in chain:
+        node['selector'] = _selector_of(node)
+    r['b']['selector'] = _selector_of(r['b'])
+    level, up_b = int(r.get('level') or 0), int(r.get('up_b') or 0)
+    lca = ele_a if level == 0 else ele_a.parent(level)
+    if isinstance(lca, NoneElement):
+        _fail('共同父元素已脱离文档，请重试')
+    _save_refs(ctx, [lca])   # 缓存成 @1：接着 click @1 / text "@1 >> .x" 都行
+    brief_a, brief_b = _ele_brief(ele_a), _ele_brief(ele_b)
+    return {'a': {**chain[0], 'text': brief_a['text']},
+            'b': {**r['b'], 'text': brief_b['text']},
+            'level': level, 'up': {'a': level, 'b': up_b},
+            'chain': chain, 'common': chain[-1]}
+
+
+def _common_lines(data):
+    """共同父元素的人读格式：a → 中间爸爸 → common（带距离）→ b。"""
+    chain, level, up_b = data['chain'], data['level'], data['up']['b']
+    rows = [('a', chain[0], data['a']['text'])]
+    rows += [(f'a({n["level"]})', n, '') for n in chain[1:-1]]
+    rows.append(('common', chain[-1], f'← 距 a {level} 层 / 距 b {up_b} 层（已存为 @1）'))
+    rows.append(('b', data['b'], data['b']['text']))
+    pad = max(len(label) for label, _, _ in rows)
+    sep = chr(10)
+    return sep.join(f'{label.ljust(pad)}  {node["selector"]}' + (f'  {text}' if text else '')
+                    for label, node, text in rows)
+
+
+def cmd_common(ctx, a):
+    """两个目标（定位符 / @n）的最近共同祖先 → 打印并缓存成 @1，便于接着 `@1 >> …`。"""
+    data = _common_data(ctx, _resolve(ctx, a.first, 'common'),
+                        _resolve(ctx, a.second, 'common'))
+    _out(ctx, data, _common_lines(data))
+
+
+def cmd_parents(ctx, a):
+    """目标元素自身 + 所有祖先：只报 tag / 稳定 id / 稳定 class（动态哈希、状态类都滤掉）。"""
+    target = a.target or '@1'
+    ele, err = _revive_target(ctx, target)
+    if err:
+        _fail(err)
+    if ele is None:
+        ele = ctx.tab.ele(target, timeout=ctx.timeout)
+        if isinstance(ele, NoneElement):
+            _fail(f'未找到：{target!r}（parents，timeout={ctx.timeout}s）')
+    _ensure_locator(ctx)
+    chain = ele._run_js(_PARENTS_JS) or []
+    if not chain:
+        _fail(f'{target} 取不到祖先链（可能已脱离文档）')
+    for node in chain:
+        node['selector'] = _selector_of(node)
+    labels = [target] + [f'parent({n["level"]})' for n in chain[1:]]
+    pad = max(len(x) for x in labels)
+    text = '\n'.join(f'{label.ljust(pad)}  {node["selector"]}'
+                     for label, node in zip(labels, chain))
+    _out(ctx, chain, text)
 
 
 def cmd_js(ctx, a):
@@ -729,8 +949,10 @@ def cmd_stop(ctx, a):
 # ----------------------------------------------------------------脚本（.hb）
 
 def cmd_pick(ctx, a):
-    """点选一个元素 → 打印多种 .hb 定位写法，并存为 @1。"""
-    from .picker import pick      # 惰性导入：picker 要用 cli 里的 find/ref 工具
+    """点选：默认点一个元素 → 打印多种 .hb 定位写法并存 @1；`pick parent` 点两个 → 共同父元素。"""
+    from .picker import pick, pick_common   # 惰性导入：picker 要用 cli 里的 find/ref 工具
+    if getattr(a, 'mode', None) or getattr(a, 'parent', False):
+        return pick_common(ctx, getattr(a, 'wait', 60))
     return pick(ctx, getattr(a, 'wait', 60))
 
 
@@ -1012,8 +1234,44 @@ def _render_line(cmd, variables):
 
 def _bi_let(ctx, env, cmd):
     quoted = cmd.quoted or [False] * len(cmd.tokens)
-    name, value = parse_let(cmd.tokens[1:], quoted[1:], env.variables)
+    tokens, qv = cmd.tokens[1:], quoted[1:]
+    pos = 2 if len(tokens) > 1 and tokens[1] == '=' else 1
+    if len(tokens) > pos and tokens[pos] == 'exists':
+        _let_exists(ctx, env, tokens[0], tokens[pos + 1:])
+        return
+    name, value = parse_let(tokens, qv, env.variables)
     env.variables[name] = value   # 值保留类型（数字/字符串/列表/变量引用）
+
+
+def _let_exists(ctx, env, name, args):
+    """`let ok = exists "<定位符>" [超时]`：把「元素存在与否」存成布尔变量。
+
+    定位符与 find 同规（DSL / @n 引用链 / css=…），可 ${} 插值；超时省略时用
+    当前 --timeout，探测用 `exists "#x" 0`（只查一次，不等待）。
+    真实错误（@n 失效、定位符非法）照常报错，不会被当成「不存在」。
+    命中时顺带把匹配结果缓存成 @1/@2…（顺序同 find），所以 `if ok: click @1` 可用；
+    未命中不动已有引用（exists 是探测，不是 find，不替上一次查找“清场”）。
+    """
+    if not name.isidentifier():
+        raise ScriptError(f'变量名不合法：{name!r}（字母/数字/下划线，且不以数字开头）')
+    if not args:
+        raise ScriptError('exists 需要定位符：let ok = exists "#kw"')
+    if len(args) > 2:
+        raise ScriptError('exists 用法：let ok = exists "定位符" [超时秒数]')
+    locator = interpolate([args[0]], env.variables)[0]
+    timeout = ctx.timeout
+    if len(args) == 2:
+        raw = interpolate([args[1]], env.variables)[0]
+        try:
+            timeout = float(raw)
+        except ValueError:
+            raise ScriptError(f'exists 超时秒数不合法：{raw!r}') from None
+    eles, err = _find_matches(ctx, locator, timeout)
+    if err:
+        _fail(err)
+    if eles:
+        _save_refs(ctx, eles)   # 命中 → @1/@2… 就是这次的结果（接着 click @1 能用）
+    env.variables[name] = bool(eles)
 
 
 def _bi_sleep(ctx, env, cmd):
@@ -1200,6 +1458,22 @@ def _exec_command(ctx, ap, cmd, args, env):
     if builtin is not None:
         builtin(ctx, env, cmd)
         return
+    # 单行裸 @n / @n 链 = 回显目标（IPython 习惯）：敲 @1、@1 parent、@1 >> .price 都能看
+    if cmd.tokens[0].startswith('@'):
+        target, flags = _bare_ref_target(cmd)
+        if target is not None:
+            saved_json = ctx.json
+            ctx.json = ctx.json or '--json' in flags
+            try:
+                _echo_ref(ctx, target)
+            finally:
+                ctx.json = saved_json
+            return
+    # 单行裸变量 = 回显它的值：let x = @1 之后敲 x 就能看到 @1
+    if len(cmd.tokens) == 1 and cmd.tokens[0].isidentifier() and cmd.tokens[0] in env.variables:
+        value = env.variables[cmd.tokens[0]]
+        _out_plain(ctx, value)
+        return
     tokens = _render_line(cmd, env.variables)   # 子命令参数渲染成字符串 argv
     sub = ap.parse_args(tokens)
     fn = getattr(sub, 'fn', None)
@@ -1338,6 +1612,17 @@ def _build_parser():
             p.add_argument('name', help='属性名')
         p.set_defaults(fn=globals()[f'cmd_{name}'])
 
+    p = sub.add_parser('parents', parents=[common],
+                       help='祖先链：目标自身 + 所有父级，只报 tag / 稳定 id / 稳定 class（省略目标 = @1）')
+    p.add_argument('target', nargs='?', default=None, help='定位符或 @n 引用（默认 @1，即最近一次 find/pick）')
+    p.set_defaults(fn=cmd_parents)
+
+    p = sub.add_parser('common', parents=[common],
+                       help='两个目标（定位符 / @n）的最近共同父元素；结果存成 @1')
+    p.add_argument('first', help='第一个目标：定位符或 @n 引用（取首个匹配）')
+    p.add_argument('second', help='第二个目标：定位符或 @n 引用（取首个匹配）')
+    p.set_defaults(fn=cmd_common)
+
     p = sub.add_parser('press', help='按键：Enter / Tab / Escape / ArrowDown / ctrl+a …', parents=[common])
     p.add_argument('target', help='定位符或 @n 引用（按键前先聚焦它；页面级快捷键用 body）')
     p.add_argument('keys', help='键名，组合键用 + 连接：Enter、shift+Tab、ctrl+a')
@@ -1383,8 +1668,13 @@ def _build_parser():
     sub.add_parser('stop', help='关闭端口上的浏览器（含 --headless 起的无头实例）',
                    parents=[common]).set_defaults(fn=cmd_stop)
 
-    p = sub.add_parser('pick', help='在浏览器里点选元素：输出多种 .hb 定位写法，并存为 @1',
+    p = sub.add_parser('pick', help='在浏览器里点选元素：输出多种 .hb 定位写法，并存为 @1；'
+                                    '`pick parent` 点两个元素 → 最近的共同父元素',
                        parents=[common])
+    p.add_argument('mode', nargs='?', default=None, choices=('parent', 'common', 'lca'),
+                   help='parent/common/lca：等两次点击，返回两个元素的最近共同父元素（存 @1）')
+    p.add_argument('--parent', action='store_true',
+                   help='同 pick parent（hb shell / .hb 里裸词会被当变量，用这个不用加引号）')
     p.add_argument('--wait', type=float, default=60,
                    help='等待点选的秒数（默认 60；Esc 取消）')
     p.set_defaults(fn=cmd_pick)
@@ -1401,9 +1691,14 @@ def _build_parser():
                    help='逐行回显命令到 stderr')
     p.set_defaults(fn=cmd_run)
 
-    sub.add_parser('shell', help='交互 shell（IPython 风格：单进程长连接，变量/@n 引用跨输入保留；'
-                                '接到的无头实例会问是否换成本地有头窗口）',
-                   parents=[common]).set_defaults(fn=cmd_shell)
+    p = sub.add_parser('shell', help='交互 shell（IPython 风格：单进程长连接，变量/@n 引用跨输入保留；'
+                                    '可预加载 .hb（同 ipython -i）；无头实例会问是否换成本地有头窗口）',
+                       parents=[common])
+    p.add_argument('file', nargs='?', default=None,
+                   help='预加载脚本（同 ipython -i）：先执行它，顶层变量/@n 引用保留，再进交互')
+    p.add_argument('script_args', nargs='*',
+                   help='传给预加载脚本的参数 → 脚本里用 ${1}/${2}…、${argc}、${argv} 取用')
+    p.set_defaults(fn=cmd_shell)
 
     ap.hb_subcommands = set(sub.choices)
     return ap
@@ -1437,7 +1732,7 @@ def _dispatch(ap, argv):
         return _run_script(ap, args, explicit)
     if args.fn is cmd_shell:
         from .repl import run_shell
-        return run_shell(ap, args)
+        return run_shell(ap, args, explicit)
     ctx = _new_ctx(args, explicit)
     needs_browser = args.fn not in _NO_BROWSER
     try:

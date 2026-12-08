@@ -13,10 +13,12 @@ Python 再用 hb 定位到它，画高亮时不会碰页面原有样式（只备
 `find` 出来再操作，或用 `@1 >> …` 链）。页面跳转不会让点选卡死：监听丢了会在新文档里
 自动补装（`_arm`），所以 click 刚触发跳转、或点选时自己点到了链接，都还能继续点。
 """
+import hashlib
 import json
 import os
 import sys
 import time
+from functools import lru_cache
 from pathlib import Path
 
 # 候选来源：与录制器共用同一份 locator.js（优先取打包进 wheel 的副本，开发态回落到仓库）
@@ -24,23 +26,45 @@ _JS_FILE = Path(__file__).with_name('_js') / 'locator.js'
 _REPO_JS = Path(__file__).resolve().parents[2] / 'extension' / 'lib' / 'locator.js'
 
 # 点选模式：悬停描边 → 左键取元素（阻止默认跳转/提交）→ 交给 HbLocator 出方案；Esc 取消。
+# need>1 时不生成定位方案：只按次序打标记（token-1 / token-2），交给 Python 算共同父元素。
 _PICK_JS = r'''
-(function (token) {
+(function (token, need) {
   var doc = document;
+  var prevPick = window.__hbPick;
   if (window.__hbPickCleanup) { try { window.__hbPickCleanup(); } catch (e) {} }
-  window.__hbPick = null;
+  // 同一 token 已点完的结果不能被「补装」抹掉（补装可能恰好赶在点击与轮询之间）
+  window.__hbPick = (prevPick && prevPick.token === token) ? prevPick : null;
   window.__hbPickToken = token;
   var hovered = null, prevOutline = '', prevOffset = '';
+  var locked = [], pickedEls = [], picked = [];
+
+  function isLocked(el) {
+    for (var i = 0; i < locked.length; i++) if (locked[i][0] === el) return true;
+    return false;
+  }
 
   function paint(el) {
     if (hovered === el) return;
-    if (hovered) { hovered.style.outline = prevOutline; hovered.style.outlineOffset = prevOffset; }
+    if (hovered && !isLocked(hovered)) {
+      hovered.style.outline = prevOutline;
+      hovered.style.outlineOffset = prevOffset;
+    }
     hovered = el;
-    if (!el || !el.style) return;
+    if (!el || !el.style || isLocked(el)) return;   // 已点中的保持蓝色虚线，不再改
     prevOutline = el.style.outline;
     prevOffset = el.style.outlineOffset;
     el.style.outline = '2px solid #e91e63';
     el.style.outlineOffset = '1px';
+  }
+
+  function restoreLocked() {
+    for (var i = 0; i < locked.length; i++) {
+      try {
+        locked[i][0].style.outline = locked[i][1];
+        locked[i][0].style.outlineOffset = locked[i][2];
+      } catch (e) {}
+    }
+    locked = [];
   }
 
   function cleanup() {
@@ -48,7 +72,39 @@ _PICK_JS = r'''
     doc.removeEventListener('click', onClick, true);
     doc.removeEventListener('keydown', onKey, true);
     paint(null);
+    restoreLocked();
     window.__hbPickCleanup = null;
+  }
+
+  function info(el, marker) {
+    var desc = el.tagName.toLowerCase();
+    try { if (window.HbLocator) desc = window.HbLocator.describe(el); } catch (e) {}
+    var text = '';
+    try { text = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 60); } catch (e) {}
+    return {marker: marker, tag: el.tagName.toLowerCase(), id: el.id || '', text: text, desc: desc};
+  }
+
+  function take(el) {
+    if (!el || el.nodeType !== 1) return;
+    var pos = pickedEls.indexOf(el);
+    var marker;
+    if (pos >= 0) {                       // 同一个元素点了两次（LCA 就是它自己），复用标记
+      marker = picked[pos].marker;
+    } else {
+      marker = token + '-' + (pickedEls.length + 1);
+      el.setAttribute('data-hb-pick', marker);
+      pickedEls.push(el);
+      var baseOutline = (el === hovered) ? prevOutline : el.style.outline;
+      var baseOffset = (el === hovered) ? prevOffset : el.style.outlineOffset;
+      locked.push([el, baseOutline, baseOffset]);
+      el.style.outline = '2px dashed #2196f3';
+      el.style.outlineOffset = '1px';
+    }
+    picked.push(info(el, marker));
+    if (picked.length >= need) {
+      cleanup();
+      window.__hbPick = {token: token, cancelled: false, need: need, picked: picked};
+    }
   }
 
   function finish(el) {
@@ -85,7 +141,8 @@ _PICK_JS = r'''
     e.preventDefault();
     e.stopPropagation();
     if (e.stopImmediatePropagation) e.stopImmediatePropagation();
-    finish(e.target);
+    if (need > 1) take(e.target);
+    else finish(e.target);
   }
 
   doc.addEventListener('mousemove', onMove, true);
@@ -93,7 +150,7 @@ _PICK_JS = r'''
   doc.addEventListener('keydown', onKey, true);
   window.__hbPickCleanup = cleanup;
   return 'ready';
-})(__TOKEN__)
+})(__TOKEN__, __CLICKS__)
 '''
 
 _UNINSTALL_JS = '''
@@ -171,7 +228,8 @@ function () {
 '''
 
 
-def _locator_source():
+@lru_cache(maxsize=1)
+def _locator_parts():
     for path in (_JS_FILE, _REPO_JS):
         try:
             return path.read_text(encoding='utf-8')
@@ -180,10 +238,22 @@ def _locator_source():
     raise RuntimeError(f'找不到定位符生成器 locator.js（试过 {_JS_FILE} 与 {_REPO_JS}）')
 
 
-def _install_js(token):
-    """注入脚本 = 定位器 + 点选器（点选器里的 __EXTRAS__ 换成额外候选枚举函数）。"""
+def locator_fingerprint():
+    """locator.js 的指纹：页面里注入的是旧版本（文件改过/旧副本）时能识别出来并重装。"""
+    return hashlib.sha1(_locator_parts().encode('utf-8')).hexdigest()[:12]
+
+
+def _locator_source():
+    """注入用源码 = locator.js + 版本戳（页面里用 window.__hbLocatorVer 判断新旧）。"""
+    return (f'{_locator_parts()}' + chr(10)
+            + f'window.__hbLocatorVer = {json.dumps(locator_fingerprint())};')
+
+
+def _install_js(token, clicks=1):
+    """注入脚本 = 定位器 + 点选器（__EXTRAS__ 换成额外候选枚举；clicks=2 时只打标记不算方案）。"""
     pick = (_PICK_JS.replace('__EXTRAS__', '(' + _EXTRAS_JS + ')')
-            .replace('__TOKEN__', json.dumps(token)))
+            .replace('__TOKEN__', json.dumps(token))
+            .replace('__CLICKS__', str(int(clicks))))
     return _locator_source() + '\n' + pick
 
 
@@ -408,13 +478,13 @@ def _armed(ctx):
         return False
 
 
-def _arm(ctx, token, budget=8.0):
+def _arm(ctx, token, budget=8.0, clicks=1):
     """注入点选器（可在页面跳转途中反复重试）→ (是否装上, 最后一条错误)。
 
     跳转中 `Runtime.evaluate` 会报 ContextLostError（新文档换了 execution context），
     这时不能当成「注入失败」直接退出——等新文档 ready 再装一次就行。
     """
-    js = _install_js(token)
+    js = _install_js(token, clicks)
     deadline = time.time() + max(1.0, float(budget))
     err = None
     while True:
@@ -428,6 +498,38 @@ def _arm(ctx, token, budget=8.0):
         if time.time() >= deadline:
             return False, err
         time.sleep(0.15)
+
+
+def _await_pick(ctx, token, wait, clicks=1):
+    """等页面回报点选结果（要几次点击由 clicks 决定）；监听被跳转冲掉就补装。"""
+    cli = _cli()
+    deadline = time.time() + max(1.0, float(wait))
+    result = None
+    last_arm = time.time()
+    try:
+        while time.time() < deadline:
+            try:
+                result = ctx.tab.run_js('return window.__hbPick')
+            except cli.BaseError:         # 页面正在跳转/关闭：不算失败，等它稳下来
+                result = None
+            if result:
+                break
+            # 监听被跳转冲掉了（或新文档还没装）：补装一次，别让 pick 卡死在这一步
+            if not _armed(ctx) and time.time() - last_arm >= 0.5:
+                try:
+                    if ctx.tab.run_js('return window.__hbPick'):   # 刚好点完了，别再装一次
+                        continue
+                except cli.BaseError:
+                    pass
+                _arm(ctx, token, budget=1.0, clicks=clicks)
+                last_arm = time.time()
+            time.sleep(0.25)
+    finally:
+        try:
+            ctx.tab.run_js(_UNINSTALL_JS)
+        except cli.BaseError:
+            pass
+    return result
 
 
 def pick(ctx, wait=60.0):
@@ -448,27 +550,7 @@ def pick(ctx, wait=60.0):
         cli._fail('注入点选脚本失败：页面一直在跳转/尚未就绪'
                   + (f'（{err}）' if str(err) else ''))
 
-    deadline = time.time() + max(1.0, float(wait))
-    result = None
-    last_arm = time.time()
-    try:
-        while time.time() < deadline:
-            try:
-                result = ctx.tab.run_js('return window.__hbPick')
-            except cli.BaseError:         # 页面正在跳转/关闭：不算失败，等它稳下来
-                result = None
-            if result:
-                break
-            # 监听被跳转冲掉了（或新文档还没装）：补装一次，别让 pick 卡死在这一步
-            if not _armed(ctx) and time.time() - last_arm >= 0.5:
-                _arm(ctx, token, budget=1.0)
-                last_arm = time.time()
-            time.sleep(0.25)
-    finally:
-        try:
-            ctx.tab.run_js(_UNINSTALL_JS)
-        except cli.BaseError:
-            pass
+    result = _await_pick(ctx, token, wait)
 
     if not result and tabs_before:
         new_ids = [t for t in (getattr(ctx.browser, 'tab_ids', ()) or ()) if t not in tabs_before]
@@ -520,3 +602,50 @@ def pick(ctx, wait=60.0):
     if target is not None:
         print('已把点选的元素存为 @1：click @1 / text @1 / input @1 "…" 直接可用'
               '（页面跳转后失效，重新 pick 或 find）')
+
+def pick_common(ctx, wait=60.0):
+    """点选两个元素 → 打印它们的最近共同父元素，并存成 @1（`hb pick parent` 走这里）。"""
+    cli = _cli()
+    if getattr(getattr(ctx, 'browser', None), 'is_headless', False):
+        print('注意：当前是无头实例，看不到窗口——点选要在有头窗口里点（headful / 有头实例）。',
+              file=sys.stderr)
+    token = 'hb' + os.urandom(4).hex()
+    tail = f'（Esc 取消，最多等 {wait:g} 秒）' + ('' if ctx.json else '…')
+    print(f'点选模式：请依次点击两个元素（第 1 个是 A、第 2 个是 B）{tail}', file=sys.stderr)
+    tabs_before = set(getattr(ctx.browser, 'tab_ids', ()) or ())
+    mounted, err = _arm(ctx, token, clicks=2)
+    if not mounted:
+        cli._fail('注入点选脚本失败：页面一直在跳转/尚未就绪'
+                  + (f'（{err}）' if str(err) else ''))
+    result = _await_pick(ctx, token, wait, clicks=2)
+    if not result:
+        new_ids = [t for t in (getattr(ctx.browser, 'tab_ids', ()) or ()) if t not in tabs_before]
+        if new_ids:
+            print('提示：点选期间新开了标签页 ' + new_ids[0][:12] + '（点选监听在原标签页上）。',
+                  file=sys.stderr)
+            print('      先 hb tab ' + new_ids[0][:8] + ' 切过去，再 pick 一次。', file=sys.stderr)
+        cli._fail(f'{wait:g} 秒内没点够两个元素（Esc 取消；iframe 里的元素当前监听不到：'
+                  f'先 find "iframe" 再操作）')
+    if result.get('cancelled'):
+        print('已取消点选')
+        return
+    picked = result.get('picked') or []
+    if len(picked) < 2:
+        cli._fail('只点到一个元素就结束了，请重试（需要依次点两个）')
+    eles = []
+    for item in picked[:2]:
+        try:
+            found = _matches(ctx, f'@data-hb-pick={item["marker"]}', timeout=1.0)
+        except Exception:
+            found = []
+        if not found:
+            cli._fail(f'点中的元素已不在页面上（{item.get("desc")}）：页面跳转/重绘了？')
+        eles.append(found[0])
+    for ele in eles:                    # 先全部定位完再擦标记（同一元素点两次时标记相同）
+        try:
+            ele.run_js('this.removeAttribute("data-hb-pick");')
+        except Exception:
+            pass
+    print(f'已点选：{picked[0].get("desc")}  →  {picked[1].get("desc")}', file=sys.stderr)
+    data = cli._common_data(ctx, eles[0], eles[1])
+    cli._out(ctx, data, cli._common_lines(data))
