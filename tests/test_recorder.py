@@ -650,3 +650,30 @@ def test_extension_pipeline(browser, server):
         fresh.close()
     finally:
         tab.close()
+
+
+def test_stable_id_filters_generated(browser, server):
+    """生成式 id（el-id-9964-9140 这类多段数字）不稳定：不算稳定 id，方案里也不出 #id。"""
+    tab = browser.new_tab(server + 'page.html')
+    try:
+        tab.wait.doc_loaded()
+        res = tab.run_js(js('locator.js') + r'''
+            var L = window.HbLocator;
+            var cases = {
+              'el-id-9964-9140': false, 'el-id-9964': false, 'id-2024-01': false,
+              'item-12-34': false, 'input-1671234567890': false, 'ember342': false,
+              'ui-id-3': false, '101': false,
+              'kw': true, 'login-form': true, 'r1': true, 'f2': true, 'btn-2': true,
+              'item-42': true, 'list': true
+            };
+            var bad = [];
+            for (var k in cases) if (L.isStableId(k) !== cases[k]) bad.push(k + '=' + L.isStableId(k));
+            var el = document.getElementById('el-id-9964-9140');
+            return {bad: bad, plan: L.best(el)};
+        ''')
+        assert res['bad'] == [], res['bad']
+        plan = res['plan']
+        assert plan['kind'] != 'none', plan
+        assert 'el-id-9964-9140' not in json.dumps(plan, ensure_ascii=False), plan
+    finally:
+        tab.close()

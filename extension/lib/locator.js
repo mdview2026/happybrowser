@@ -260,9 +260,21 @@
     return /\d/.test(id) ? 115 : 135;
   }
 
+  // 生成式 id 的「数字尾巴」：el-id-9964-9140 / tab-12-34 / panel-2024
+  // —— 4 位以上的纯数字段，或两段以上的小数字，都当成渲染时生成的（每次刷新会变）
+  function hasGeneratedDigits(id) {
+    let groups = 0;
+    for (const seg of id.split(/[-_]+/)) {
+      if (!/^\d+$/.test(seg)) continue;
+      if (seg.length >= 4) return true;
+      if (seg.length >= 2) groups++;
+    }
+    return groups >= 2;
+  }
+
   function isStableId(id) {
     return !!id && id.length <= 80 && !/[\s:]/.test(id) && !GENERATED_ID.test(id) &&
-      !/^\d+$/.test(id) && !/\d{6,}/.test(id);
+      !/^\d+$/.test(id) && !/\d{6,}/.test(id) && !hasGeneratedDigits(id);
   }
 
   function usableValue(v, max) {
