@@ -518,7 +518,8 @@
     return (plan.kind === 'flat' || (plan.kind === 'anchored' && !plan.anchor.index)) ? 1 : 0;
   }
 
-  // best(el) → plan；plan.alts 是备选方案（面板里可切换），plan.all 是“全部同类”抓取用的描述
+  // best(el) → plan；plan.alts 是备选方案（面板里可切换），plan.all 是“全部同类”抓取用的描述。
+  // options.scope = 父节点元素时，只在它内部求唯一/序号（pick 锚点模式用）：不再找父级锚点。
   function best(el, options) {
     options = options || {};
     if (!el || el.nodeType !== 1) return {kind: 'none', reason: '目标不是元素'};
@@ -530,15 +531,24 @@
       return {kind: 'none', reason: '元素在 shadow DOM 内，hb 的页面级查找进不去', alts: []};
     }
     const doc = el.ownerDocument;
+    const scope = (options.scope && options.scope.nodeType === 1) ? options.scope : doc;
+    if (scope !== el && scope !== doc && !scope.contains(el)) {
+      return {kind: 'none', reason: '目标不在给定的父节点里', alts: []};
+    }
     const ctx = {cache: options.cache || new Map(), deadline: now() + (options.budget || TIME_BUDGET),
-                 total: Math.max(1, (doc.body ? doc.body.getElementsByTagName('*').length : 0))};
+                 total: Math.max(1, (scope === doc
+                   ? (doc.body ? doc.body.getElementsByTagName('*').length : 0)
+                   : scope.getElementsByTagName('*').length))};
     if (options.ignore) setIgnore(options.ignore);
-    const flat = search(el, doc, ctx, true);
-    // 目标自己就能唯一认出 → 不劳烦父级；认不出（同类太多）→ 请一个认得出的祖先当锚点
-    const an = flat.unique ? null : anchored(el, ctx);
+    const flat = search(el, scope, ctx, true);
+    // 目标自己就能唯一认出 → 不劳烦父级；认不出（同类太多）→ 请一个认得出的祖先当锚点。
+    // 调用方已经给了父节点（options.scope）时不再往上找：父节点就是锚点。
+    const an = (flat.unique || options.scope) ? null : anchored(el, ctx);
     const cands = [flat.unique, flat.indexed, an].filter(Boolean);
     if (!cands.length) {
-      return {kind: 'none', reason: '页面上没有能区分它的属性/文本（同类太多）', alts: []};
+      return {kind: 'none',
+              reason: (options.scope ? '父节点内' : '页面上') + '没有能区分它的属性/文本（同类太多）',
+              alts: []};
     }
     // 不靠序号的方案优先于靠序号的；其余比评分
     cands.sort((x, y) => (solid(y) - solid(x)) || (y.score - x.score));

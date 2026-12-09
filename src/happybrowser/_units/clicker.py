@@ -7,23 +7,55 @@
 - M5 增补 to_download/to_upload（依赖 DownloadManager 与 setter）。"""
 from pathlib import Path
 from random import randint
-from time import perf_counter
+from time import perf_counter, sleep
 
 from ..settings import Settings
 from .._functions.web import offset_scroll
 from .._units.downloader import TabDownloadSettings
 from .._units.waiter import wait_mission
-from ..errors import CanNotClickError, CDPError, NoRectError, AlertExistsError, JavaScriptError
+from ..errors import (BaseError, CanNotClickError, CDPError, NoRectError, AlertExistsError,
+                      JavaScriptError)
+
+
+def _rect_ready(rect):
+    """矩形是否有真实几何尺寸（宽高都 > 0）。量不到就当正常，避免把正常点击误降级。"""
+    try:
+        return rect[1][0] - rect[0][0] > 0 and rect[2][1] - rect[0][1] > 0
+    except (TypeError, IndexError, KeyError):
+        return True
+
+
+def _ensure_clickable(ele, rect):
+    """零尺寸兜底：先结束动画恢复真实几何，仍为 0 再退化成 JS 点击。
+
+    返回 (rect, fallback)，fallback 为 None / 'finish-animations' / 'js-click'。
+    getAnimations 是标准 Web Animations API，不涉及任何站点类名。
+    """
+    if _rect_ready(rect):
+        return rect, None
+    try:
+        ele._run_js("this.getAnimations({subtree: true})"
+                    ".forEach(a => { try { a.finish() } catch (e) {} });")
+    except JavaScriptError:
+        pass
+    sleep(.1)
+    try:
+        rect = ele.rect.viewport_corners
+    except BaseError:
+        pass
+    return (rect, 'finish-animations') if _rect_ready(rect) else (rect, 'js-click')
 
 
 class Clicker(object):
     def __init__(self, ele):
         self._ele = ele
+        self.fallback = None      # 最近一次点击是否用了零尺寸兜底（None / finish-animations / js-click）
 
     def __call__(self, by_js=False, timeout=2, wait_stop=None):
         return self.left(by_js, timeout, wait_stop)
 
     def left(self, by_js=False, timeout=2, wait_stop=None):
+        self.fallback = None
         if self._ele.tag == 'option':
             if not self._ele.states.is_selected:
                 self._ele.parent('select').select.by_option(self._ele)
@@ -60,10 +92,17 @@ class Clicker(object):
                 elif by_js is False:
                     raise NoRectError
 
+            if can_click:
+                rect, self.fallback = _ensure_clickable(self._ele, rect)
+
+            if can_click and self.fallback == 'js-click':
+                by_js = True
+
             if can_click and not self._ele.states.is_in_viewport:
                 by_js = True
 
-            elif can_click and (by_js is False or not self._ele.states.is_covered):
+            elif can_click and self.fallback != 'js-click' and (by_js is False
+                                                                or not self._ele.states.is_covered):
                 x_start = int(rect[0][0])
                 x_end = int(rect[1][0])
                 y_start = int(rect[0][1])

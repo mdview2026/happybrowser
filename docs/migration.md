@@ -12,7 +12,7 @@ lxml 已全部内化或移除）。本文按「什么不用改 / 怎么改 / 什
 | Q Builder | API 同形：`Q.tag/t:ext/owntext/id/cls/attr(name)`、`.eq/.contains/.startswith/.endswith/.regex/.word/.exists`、`&`/`\|`/`~`、`canonical()`、`xpath(relative=True)` |
 | 动作 | click（随机探测/定点/多击/at）、input（CJK）、hover、drag、actions 链、scroll、Keys 常量 |
 | 监听 | `tab.listen.start/wait/steps/wait_silent`；包在 loadingFinished 后入队，`packet.response.body` 可直接读（json 自动 loads 成 dict） |
-| 下载/上传 | `click.to_download()/to_upload()`、mission.wait、重名 rename/overwrite/skip |
+| 下载/上传 | `click.to_download()/to_upload()`、mission.wait、重名 rename/overwrite/skip；CLI 已有 `hb download` / `hb upload` |
 | wait 族 | `ele.wait.displayed/clickable/deleted/...`、`tab.wait.doc_loaded/download_begin/...`（返回元素本体的按 truthiness 用） |
 | 相对定位 | parent/prev/next/child/prevs/nexts，**负 index 保留**（生态在用） |
 | NoneElement | 链式取值、`isinstance(x, NoneElement)` 判定、NoneElement_value 语义同 fork |

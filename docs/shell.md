@@ -81,9 +81,9 @@ hb shell                        & rem 这次横幅不再带「无头实例」
 shell 里不需要再写 `hb`。所有 `hb` 子命令原样可用（`open` / `find` / `snapshot` /
 `click` / `input` / `text` / `attr` / `html` / `press` / `select` / `js` / `wait` / `shot` /
 `url` / `dialog` / `tabs` / `tab` / `pages` / `adopt` / `release` / `task` / `handoff` /
-`takeover` / `finish` / `download` / `hl` / `nohl` / `pick` / `explain` / `close` / `run`），另有 `.hb` 内建语句
+`takeover` / `finish` / `download` / `upload` / `hl` / `nohl` / `pick` / `explain` / `close` / `run`），另有 `.hb` 内建语句
 （`let` / `set` / `sleep` / `echo` / `debug` / `info` / `warn` / `error` / `loglevel` /
-`assert` / `if` / `elif` / `else` / `loop` / `for` / js 围栏块）和 shell 元命令（见第 8 节）。
+`assert` / `if` / `elif` / `else` / `loop` / `for` / `retry` / js 围栏块）和 shell 元命令（见第 8 节）。
 
 ```
 hb [1]> open example.com
@@ -123,6 +123,16 @@ argv = []
 
 - `let`（别名 `set`）只接受**一个**值：数字 `3` / `3.14`、引号字符串、列表 `["a", "b"]`、
   变量引用（裸标识符）。不做算术，`let m = n + 1` 会报错。
+- 也可以把命令/JS 的结果接进变量：
+  - `let title = js "return document.title"`：代码里的 `${}` 会按 `.hb` 变量插值
+    （```js 围栏块相反，原文不插值）；返回值保留 JSON 原生类型。
+  - `let n = count ".el-table__row" 2`：等最多 2 秒，返回匹配个数（超时 0），
+    命中时同样缓存 `@1…`。
+  - `let t = newest_tab`：最近新建标签页的 id，常见写法
+    `click … --wait-popup` → `let t = newest_tab` → `tab ${t}` → `close`。
+  - `let back = current_tab`：当前页 id，切走/`close` 后 `tab ${back}` 回到原页。
+- `retry N:` 块：块内任一步失败就整块从头重跑（中间失败不累计失败数）；次数用尽才记 1 次。
+  shell 的单行输入支持内联形式 `retry 3: run lib/xxx.hb "参数"`；多行块请写进 `.hb`。
 - 命令参数里用 `${name}` 插值；整体只有 `${n}` 一个 token 时保留类型，否则拼成字符串。
   未定义的 `${x}` 原样保留。
 - 变量的**消息部分**（`echo` / 日志 / `assert` 的消息）是自由文本，不用加引号，`${}` 照常插值。
@@ -135,6 +145,11 @@ argv = []
 - 引用按 backendNodeId 复活，**页面跳转后失效**（会明确报错）：重新 `find` 即可。
 - 引用可以继续接链 / 方向轴：`@2 >> .price`（后代）、`@2 > .price`（直接子）、
   `@2 parent`、`@2 next(.btn)`、`@2 prev`，以及多级 `@2 >> .body > .price`。
+- **链头也可以直接写定位符**，不用先 `find` 成 `@n`：`find '.card >> .buy'`、
+  `text '#c2 > h3'`、`click '@data-testid="x" >> button'`；`find` 有多个链头时取并集，
+  `text/click/attr` 这类单目标命令取第一个。方向轴 `parent/next/prev` 仍需 `@n` 开头。
+- 链里的 `>` 是分隔符，所以 DSL 属性值里带 `>` 要加引号（`@title="a > b"`）；
+  `css=` 选择器里的 `>` 是 CSS 组合符，不会被当分隔符：`find 'css=div.card > h3'` 仍是纯 CSS。
 - `@n` 指向 iframe 时，`>>` / `>` 进入那个 frame 的文档里找（同域/跨域都行）。
 - 引用可以存进变量：`let x = @1`（值是字符串 `"@1"`）——之后 `click x`、`text x` 直接当目标，
   引用链写 `find "${x} >> .price"`；**单行敲变量名**（`x`）就回显它的值，像 IPython 一样看结果：
@@ -250,6 +265,9 @@ hb [10]> wait js "return window.appReady === true"
 `click` 的 JSON 回执会包含 `popups` 和 `dialog`；`click "#open" --wait-popup` 会显式等待
 新标签，但不会自动切过去。`download "#dl" --path . --rename "data.txt"` 封装点击下载、
 捕获 DownloadMission 与等待完成，文件冲突可加 `--file-exists rename|overwrite|skip`。
+`upload "#f" a.xlsx b.xlsx` 给文件输入框或「点击后弹选择框的区域」塞入本地文件
+（`--by-js` 用 JS 触发；多文件只对允许 `multiple` 的控件有效）。`click` 默认真实鼠标，
+目标尺寸为 0 时会先结束动画再点，仍不行才退化成 JS 点击（JSON 回执带 `fallback`）。
 
 ### 6.2 任务空间与人机交接
 
@@ -502,12 +520,39 @@ hb [2]> click @1
 
 - 候选来源是 `extension/lib/locator.js`，**与录制器同一套算法**（稳定 id/属性/class、
   文本片段、序号、父级锚点），所以手点出来的定位符和录制脚本风格一致。
+- 点选时鼠标下的元素会画**红色边框**（另配一个尺寸角标），右下角浮层列出它可用于
+  定位的属性：稳定 `id` / `class`、`data-testid` 等测试钩子、`name` / `placeholder` /
+  `aria-*` / `role` / `type` / `title` / `alt` / `href` / `value` 等，以及一条祖先路径。
+  **动态 id/class**（`#app-17283`、`.css-1x2y3z` 这类每次渲染都会变的）不列出，只在
+  底部折叠成一行「已忽略动态：…」。
+- **滚轮 ↑ = 选父级，滚轮 ↓ = 回到子级**（`↑` / `↓` 键同样可以），右下角显示当前
+  第几层；选定后左键点一下就取这一层，不用精确点到它。指针移出当前高亮元素后自动
+  恢复跟随鼠标。滚轮只用来换层级，不会滚动页面。
+- 高亮层是独立的覆盖层（shadow root），**不改页面元素的任何样式**；页面自己重绘、
+  或者元素本来没有可见背景，边框也照样贴合它的真实边界。
 - 「唯一 / 第 n/m 个」是按 hb 的 `find` 语义**实际跑一遍**得到的结论，`--index` 该写几它算好；
   标 `×` 的是复核没命中（比如落在 shadow DOM 里），别直接粘。
 - 点中的元素 = `@1`（`hl @1` 可以再确认一次）；页面跳转后失效，重新 `pick`。
 - 点选期间页面跳转（`click` 刚触发跳转就 `pick`、或点选时自己点到了链接）不会卡死：
   监听会跟着新文档自动补装上，继续点就行；跳转把监听冲掉的瞬间最多有一拍延迟。
 - 同款元素会多给一条 `find … --all` + `loop N:` 的批量写法。
+- **`pick anchor`：点「父节点 + 它里面的子节点」，生成 `父 >> 子`**，目标永远是子元素（存 `@1`）。
+  两次点击**顺序不限**，自动判断谁包含谁；两个元素没有包含关系（兄弟）会报错——
+  要最近共同父元素用 `pick parent`。父节点自己唯一时是一行：
+
+  ```
+  hb [3]> pick anchor
+  点选模式：请依次点击两个元素（一个父节点 + 它里面的子节点，顺序不限）…
+  已点选：form#login-form「搜索」  ⊃  input#kw「搜索关键词」
+  点选：form#login-form「搜索」  ⊃  input#kw「搜索关键词」  （锚点内候选 1 条）
+    锚点：#login-form    [唯一]
+     1. find "#login-form >> #kw"  [锚点+目标] 父节点内唯一
+  已把目标（子元素）存为 @1：click @1 / text @1 直接可用
+  ```
+
+  父节点自己也需要序号时输出两行（逐行执行，最后一行才把子元素存成 `@1`）：
+  `find 'div && .box' --index 1` → `find '@1 >> input && .field'`。
+  `hb shell` 里写 `pick --anchor`（裸词 `anchor` 会被当变量）。
 - 非 TTY / 脚本里也能用：`pick` 会阻塞等人点（`--wait` 秒数），`--json` 出结构化结果。
   管道/自动化环境里建议直接用 `-e` + 定位符，别依赖人工点。
 - 局限：只支持本文档 light DOM（shadow DOM 里拿不到可靠定位符；iframe 里的元素当前监听不到，

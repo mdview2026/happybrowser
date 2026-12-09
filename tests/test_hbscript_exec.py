@@ -19,8 +19,9 @@ class _Ctx:
     json = False
     timeout = 5          # 与 hb 命令行 --timeout 默认值一致（exists 省略秒数时用它）
 
-    def __init__(self, tab=None):
+    def __init__(self, tab=None, browser=None):
         self.tab = tab
+        self.browser = browser
 
 
 class _Tab:
@@ -29,11 +30,12 @@ class _Tab:
     matches 模拟 find/eles：{定位符: [元素…]}，查询记录进 queries（含 timeout）。
     """
 
-    def __init__(self, result=None, error=None, matches=None):
+    def __init__(self, result=None, error=None, matches=None, fail_times=0):
         self.calls = []
         self.result, self.error = result, error
         self.matches = dict(matches or {})
         self.queries = []
+        self.fail_times = fail_times
 
     def eles(self, locator, timeout=None):
         self.queries.append((locator, timeout))
@@ -41,6 +43,9 @@ class _Tab:
 
     def run_js(self, script, *args, timeout=None):
         self.calls.append((script, args))
+        if self.fail_times > 0:
+            self.fail_times -= 1
+            raise JavaScriptError('第一次失败', desc='第一次失败', line=1)
         if self.error is not None:
             raise self.error
         return self.result
@@ -52,14 +57,14 @@ class _Args:
         self.keep_going = keep_going
 
 
-def run(capsys, text, keep_going=False, path=None, tab=None, echo=False):
+def run(capsys, text, keep_going=False, path=None, tab=None, echo=False, browser=None):
     """执行脚本源码 → (退出码, stdout 行列表, stderr 文本)；path 提供脚本路径（嵌套 run 基准）。"""
     script = parse_script(text)
     if path is not None:
         script.path = str(path)
     args = _Args(keep_going)
     args.echo = echo
-    code = _exec_script(_Ctx(tab), None, script, args)
+    code = _exec_script(_Ctx(tab, browser), None, script, args)
     cap = capsys.readouterr()
     return code, cap.out.strip().splitlines(), cap.err
 
@@ -567,3 +572,157 @@ def test_bare_ref_lines_recognized():
     assert parse('@1 --json') == ('@1', ['--json'])
     assert parse('@data-testid=foo') == (None, [])          # 定位符，不是引用
     assert parse('@1 --timeout 2') == (None, [])            # 带别的开关 → 交给子命令
+
+
+# ---------------------------------------------------------------- P1: let = js / count / newest_tab
+class _Browser:
+    def __init__(self, tab_ids=('id1', 'id2')):
+        self.tab_ids = list(tab_ids)
+
+
+def test_let_js_returns_value_and_injects_hb(capsys):
+    tab = _Tab(result='标题')
+    code, out, err = run(capsys, '''let t = js "return document.title"
+echo ${t}
+''', tab=tab)
+    assert code == 0, err
+    assert out == ["'标题'", '标题']
+    script, args = tab.calls[0]
+    assert 'var hb = arguments[0];' in script
+    assert args[0]['argc'] == 0 and args[0]['argv'] == []
+
+
+def test_let_js_expression_auto_return(capsys):
+    tab = _Tab(result=3)
+    code, out, err = run(capsys, '''let n = js "document.querySelectorAll('p').length"
+assert ${n} == 3
+''', tab=tab)
+    assert code == 0, err
+    assert "return (document.querySelectorAll('p').length);" in tab.calls[0][0]
+
+
+def test_let_js_number_and_list_types(capsys):
+    tab = _Tab(result=3)
+    code, out, err = run(capsys, '''let n = js "return 3"
+assert ${n} == 3
+''', tab=tab)
+    assert code == 0, err
+    tab = _Tab(result=['a', 'b'])
+    code, out, err = run(capsys, '''let ids = js "return ['a', 'b']"
+for x in ids:
+    echo ${x}
+''', tab=tab)
+    assert code == 0, err
+    assert out == ["['a', 'b']", 'a', 'b']
+
+
+def test_let_js_empty_dict_is_falsy(capsys):
+    tab = _Tab(result={})
+    code, out, err = run(capsys, '''let info = js "return {}"
+if info:
+    echo yes
+else:
+    echo no
+''', tab=tab)
+    assert code == 0, err
+    assert out == ['{}', 'no']
+
+
+def test_let_js_interpolates_hb_variables(capsys):
+    tab = _Tab(result=2)
+    code, out, err = run(capsys, '''let sel = "a"
+let n = js "return document.querySelectorAll('${sel}').length"
+echo ${n}
+''', tab=tab)
+    assert code == 0, err
+    assert "querySelectorAll('a')" in tab.calls[0][0]
+    assert out == ['2', '2']
+
+
+def test_let_js_error_has_line(capsys):
+    err_obj = JavaScriptError('boom', desc='boom', line=2)
+    tab = _Tab(error=err_obj)
+    code, out, e = run(capsys, 'let x = js "return 1"\n', tab=tab)
+    assert code == 1
+    assert '第 1 行' in e and 'boom' in e
+
+
+def test_let_count(capsys):
+    tab = _Tab(matches={'#x': [1, 2, 3]})
+    code, out, err = run(capsys, '''let n = count "#x" 0
+assert ${n} == 3
+''', tab=tab)
+    assert code == 0, err
+    assert tab.queries == [('#x', 0.0)]
+    tab = _Tab()
+    code, out, err = run(capsys, '''let n = count "#none" 0
+assert ${n} == 0
+''', tab=tab)
+    assert code == 0, err
+
+
+def test_let_current_tab(capsys):
+    tab = _Tab()
+    tab.tab_id = 'cur1'
+    code, out, err = run(capsys, '''let t = current_tab
+echo ${t}
+''', tab=tab)
+    assert code == 0, err
+    assert out == ['cur1']
+
+
+def test_let_newest_tab(capsys):
+    tab = _Tab()
+    code, out, err = run(capsys, 'let t = newest_tab\necho ${t}\n', tab=tab,
+                         browser=_Browser(['id1', 'id2']))
+    assert code == 0, err
+    assert out == ['id1']
+
+
+@pytest.mark.parametrize('script, needle', [
+    ('let = js "x"\n', '变量名不合法'),
+    ('let x = js\n', 'js 需要代码'),
+    ('let x = count\n', 'count 需要定位符'),
+    ('let x = count "#x" 1 2\n', 'count 用法'),
+    ('let x = newest_tab extra\n', 'newest_tab 不带参数'),
+    ('let x = current_tab extra\n', 'current_tab 不带参数'),
+])
+def test_let_p1_bad_args(capsys, script, needle):
+    code, out, err = run(capsys, script, tab=_Tab())
+    assert code == 1
+    assert needle in err
+
+
+# ---------------------------------------------------------------- P2: retry 块
+SUB = '```js\nreturn 1;\n```\n'
+
+
+def test_retry_succeeds_after_failure(capsys, tmp_path):
+    sub = tmp_path / 'flaky.hb'
+    sub.write_text(SUB, encoding='utf-8')
+    tab = _Tab(result=1, fail_times=1)
+    code, out, err = run(capsys, f'''retry 3:
+    run "{sub}"
+''', tab=tab)
+    assert code == 0, err
+    assert '[WARN] retry 第 1/3 次' in err
+
+
+def test_retry_exhausted_counts_one_failure(capsys, tmp_path):
+    sub = tmp_path / 'always_fail.hb'
+    sub.write_text(SUB, encoding='utf-8')
+    tab = _Tab(result=1, fail_times=3)
+    code, out, err = run(capsys, f'''retry 3:
+    run "{sub}"
+''', tab=tab)
+    assert code == 1
+    assert err.count('错误（') == 1
+    assert '第一次失败' in err
+
+
+def test_retry_inline(capsys, tmp_path):
+    sub = tmp_path / 'flaky.hb'
+    sub.write_text(SUB, encoding='utf-8')
+    tab = _Tab(result=1, fail_times=1)
+    code, out, err = run(capsys, f'retry 2: run "{sub}"\n', tab=tab)
+    assert code == 0, err

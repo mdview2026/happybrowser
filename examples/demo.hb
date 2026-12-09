@@ -73,6 +73,15 @@ for sel in ["p", "svg"]:              # 遍历列表（Python 风格）
 for k in range(2):                    # range(N)：k 取 0..N-1
     debug range 轮次 ${k}
 
+# ---------- 5b. retry 块：整块失败就从头重跑 ----------
+# 中间失败不累计；次数用尽才记 1 次失败。这里用 JS 计数器模拟「第一次故意失败」。
+retry 2:
+    ```js
+    window.__retryDemo = (window.__retryDemo || 0) + 1;
+    if (window.__retryDemo < 2) throw new Error('演示：第一次故意失败');
+    return '第二次成功';
+    ```
+
 # ---------- 6. 嵌套块 ----------
 loop 2:
     for sel in ["p", "svg"]:

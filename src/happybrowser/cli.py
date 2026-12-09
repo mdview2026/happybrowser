@@ -5,6 +5,7 @@
     hb --headless open https://a.com     # 无头模式：不占窗口（仅影响新启动的浏览器）
     hb open www.baidu.com                # 缺协议自动补：裸域名 https，localhost/IP http
     hb find "#kw"                        # DSL 定位（? 可省略），输出 @1/@2… 引用
+    hb find ".card >> .buy"              # 链头直接写定位符：后代 / 直接子元素不需要先 find 成 @n
     hb find ".item" --all               # 返回全部匹配；--index 3 只取第 3 个（-1 末尾）
     hb find "css=div.item > a"            # 显式 CSS 旁路（组合符/:has/:nth-child 等 DSL 写不出的）
     hb text "@2 >> .price"              # 在第 2 个匹配里继续找（>> 后代，> 直接子元素）
@@ -17,8 +18,11 @@
     hb select "#city" "上海" --by value    # 下拉框选择（默认按选项文本；--by value / --by index）
     hb text "#result"                    # 读文本；attr/html/js/shot 同理
     hb pick                              # 在浏览器里点元素 → 多种定位写法，并存成 @1
+                                         #   红框高亮；滚轮 ↑↓ 选父级/子级；右下角列可定位属性
     hb pick parent                       # 依次点两个元素 → 它们的最近共同父元素（存 @1）
-    hb pick --parent                     # 同上；.hb 脚本 / hb shell 里裸词是变量，用这个免加引号
+    hb pick anchor                       # 父节点 + 子节点两次点击（顺序不限）→ find '父 >> 子'，子存 @1
+    hb pick --anchor                     # 同上；.hb 脚本 / hb shell 里裸词是变量，用这个免加引号
+    hb pick --parent                     # 同 pick parent（hb shell / .hb 里裸词是变量，用这个免加引号）
     hb pick --wait 120                   # 等多一点时间再点（默认 60 秒）
     hb hl / hb hl "@1"                   # 高亮（无参=高亮 find 缓存的所有引用；nohl 取消）
     hb tabs / hb tab <id前缀>            # 标签页列表与切换
@@ -70,8 +74,9 @@ from ._core.tools import port_is_using
 from ._elements.element import Element, _get_node_by_backend_id
 from ._elements.none_element import NoneElement
 from .errors import BaseError, ContextLostError, ElementLostError, JavaScriptError
+from ._units.clicker import _ensure_clickable
 from ._functions.snapshot import ACTIONABLE_ROLES
-from .hbscript import (LOG_LEVELS, Assert, For, If, JsBlock, ListLit, Loop, ScriptError,
+from .hbscript import (LOG_LEVELS, Assert, For, If, JsBlock, ListLit, Loop, Retry, ScriptError,
                        eval_expr, interpolate, parse_let, parse_script, value_of)
 
 STATE_DIR = Path.home() / '.happybrowser'
@@ -310,6 +315,7 @@ def _revive_ref(ctx, target):
 
 
 _REF_HEAD = re.compile(r'^@(\d+)')
+_CSS_SEG_RE = re.compile(r'^\s*\??\s*css\s*[:=]\s*')
 _AXIS_NAMES = ('parent', 'next', 'prev')
 _AXIS_RE = re.compile(r'(parent|next|prev)(?![A-Za-z0-9_.\-])')
 _FRAME_TAGS = ('iframe', 'frame', 'object')
@@ -344,6 +350,49 @@ def _consume_parens(s):
     raise _CliError(f'引用链的括号没有闭合：{s!r}')
 
 
+def _split_chain(target, src=None):
+    """按顶层 `>>`（后代）/ `>`（直接子元素）切定位链。
+
+    引号里的 `>`、以及 `css=` 选择器里的单 `>`（CSS 组合符）不算分隔符；
+    `>>` 永远是分隔符（CSS 里没有这种写法）。没有分隔符时返回 None。
+    src 只用于报错信息（引用链会把自己的完整写法传进来）。
+    """
+    seps, i, n, quote = [], 0, len(target), None
+    while i < n:
+        ch = target[i]
+        if quote:
+            if ch == '\\':
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+        elif ch == '>':
+            if i + 1 < n and target[i + 1] == '>':
+                seps.append((i, '>>'))
+                i += 2
+                continue
+            seg_start = seps[-1][0] + len(seps[-1][1]) if seps else 0
+            if not _CSS_SEG_RE.match(target[seg_start:i]):
+                seps.append((i, '>'))
+        i += 1
+    if not seps:
+        return None
+    head = target[:seps[0][0]].strip()
+    steps = []
+    for k, (pos, kind) in enumerate(seps):
+        end = seps[k + 1][0] if k + 1 < len(seps) else n
+        loc = target[pos + len(kind):end].strip()
+        if not loc:
+            raise _CliError(f'定位链缺少定位符：{src or target!r}'
+                            '（写法：div.card >> .item）')
+        steps.append((kind, loc))
+    return head, steps
+
+
 def _parse_ref_chain(target):
     """解析引用定位链，如 `@3 parent >> .price > span` / `@2 next(2)`。
 
@@ -351,7 +400,7 @@ def _parse_ref_chain(target):
     - `('>>', 定位符)` 后代查找、`('>', 定位符)` 直接子元素
     - `('parent'|'next'|'prev', None|层数|索引|定位符)`
     不是引用链（如普通 DSL `@data-id` / `#kw`）返回 None。
-    方向轴只能紧跟在 `@n`（或上一个方向轴）后面；子定位符里不能再出现 `>`。
+    方向轴只能紧跟在 `@n` 或上一个方向轴后面；`css=` 子定位符里可以带 `>`。
     """
     m = _REF_HEAD.match(target)
     if not m:
@@ -383,18 +432,29 @@ def _parse_ref_chain(target):
         steps.append((axis, arg))
     if not rest:
         return ref, steps
-    while rest:
-        if rest.startswith('>>'):
-            kind, rest = '>>', rest[2:].strip()
-        else:
-            kind, rest = '>', rest[1:].strip()
-        ends = [i for i in (rest.find('>>'), rest.find('>')) if i >= 0]
-        cut = min(ends) if ends else len(rest)
-        loc, rest = rest[:cut].strip(), rest[cut:]
-        if not loc:
-            raise _CliError(f'引用链缺少定位符：{target!r}（写法：@2 >> .item）')
-        steps.append((kind, loc))
+    split = _split_chain(rest, target)
+    head, tail = split if split else ('', [])
+    if head:
+        raise _CliError(f'无法识别的引用步骤：{target!r}（方向轴后面不能再接定位符）')
+    steps.extend(tail)
     return ref, steps
+
+
+def _parse_chain(target):
+    """@n 链 / 普通定位符开头的链 → (head, steps)；不是链 → None。
+
+    `find '.card >> .buy'`、`text '.card > h3'` 不用先 find 成 @n：链头可以直接写
+    定位符（`@n` 仍然支持）。方向轴 parent/next/prev 只支持 @n 开头。
+    """
+    if _REF_HEAD.match(target):
+        return _parse_ref_chain(target)
+    parts = _split_chain(target)
+    if parts is None:
+        return None
+    head, steps = parts
+    if not head:
+        raise _CliError(f'定位链缺少开头的定位符：{target!r}（写法：div.card >> .item）')
+    return head, steps
 
 
 def _ref_step(ele, kind, arg, timeout):
@@ -411,6 +471,37 @@ def _ref_step(ele, kind, arg, timeout):
     return method(arg, timeout=timeout)
 
 
+def _step_all(eles, kind, arg, timeout):
+    """链的一步：对当前所有元素求值，合并结果（去重、保持找到的顺序）。
+
+    多个起点共享同一份超时预算，避免链头匹配到很多容器时等上 N 倍 timeout。
+    """
+    out, seen = [], set()
+    end = time.monotonic() + max(.01, timeout)
+    total = len(eles)
+    for n, ele in enumerate(eles):
+        left = end - time.monotonic()
+        if n and left <= 0:
+            break
+        t = max(.02, left if total == 1 else left / (total - n))
+        if kind == '>>':
+            got = ele.eles(arg, timeout=t)
+        elif kind == '>':
+            got = ele.children(arg, timeout=t)
+        else:
+            got = [_ref_step(ele, kind, arg, t)]
+        for got_ele in got or ():
+            if isinstance(got_ele, NoneElement):
+                continue
+            key = getattr(got_ele, '_backend_id', None)
+            key = key if key is not None else id(got_ele)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(got_ele)
+    return out
+
+
 def _as_frame(ele):
     """iframe/frame/object 元素 → Frame 对象（与 find 首次查到时的包装一致）。
 
@@ -421,68 +512,65 @@ def _as_frame(ele):
     return _get_node_by_backend_id(ele.owner, ele._backend_id) or ele
 
 
+def _chain_elements(ctx, head, steps, timeout, src=None):
+    """定位链 → (匹配列表, 错误)；head 是 @n 或普通定位符，每一步都对全部元素求值。"""
+    src = src or head
+    if _REF_HEAD.fullmatch(head):
+        ele, err = _revive_ref(ctx, head)
+        if err:
+            return [], err
+        scope = [ele]
+    else:
+        try:
+            scope = list(ctx.tab.eles(head, timeout=timeout))
+        except BaseError as e:
+            return [], f'{head}：{e}'
+    if not scope:
+        return [], None
+    if steps and steps[0][0] in ('>>', '>'):
+        scope = [_as_frame(e) for e in scope]
+    for kind, arg in steps:
+        if not scope:
+            return [], None
+        try:
+            scope = _step_all(scope, kind, arg, timeout)
+        except BaseError as e:
+            return [], f'{src}：{e}'
+    return scope, None
+
+
 def _revive_target(ctx, target):
-    """@n 或 @n 链 → (ele, None)；非引用链 → (None, None)；失败 → (None, 原因)。"""
+    """@n / 定位链 → (ele, None)；不是链 → (None, None)；失败 → (None, 原因)。"""
     try:
-        chain = _parse_ref_chain(target)
+        chain = _parse_chain(target)
     except _CliError as e:
         return None, str(e)
     if chain is None:
         return None, None
-    ref, steps = chain
-    ele, err = _revive_ref(ctx, ref)
+    eles, err = _chain_elements(ctx, chain[0], chain[1], ctx.timeout, target)
     if err:
         return None, err
-    if steps and steps[0][0] in ('>>', '>'):
-        ele = _as_frame(ele)
-    for kind, arg in steps:
-        try:
-            ele = _ref_step(ele, kind, arg, ctx.timeout)
-        except BaseError as e:
-            return None, f'{target}：{e}'
-        if isinstance(ele, NoneElement):
-            return None, f'未找到：{target}（timeout={ctx.timeout}s）'
-    return ele, None
+    if not eles:
+        return None, f'未找到：{target}（timeout={ctx.timeout}s）'
+    return eles[0], None
 
 
 def _find_matches(ctx, locator, timeout=None):
-    """find 的目标 → (eles, err)；支持在 @n 引用作用域里继续查找。
+    """find 的目标 → (eles, err)；@n / 普通定位符开头都能接 >> / > 定位链。
 
     timeout 省略时用当前 --timeout（`let ok = exists …` 会传入自己的探测超时）。
     """
     timeout = ctx.timeout if timeout is None else timeout
     try:
-        chain = _parse_ref_chain(locator)
+        chain = _parse_chain(locator)
     except _CliError as e:
         return [], str(e)
     if chain is None:
-        return list(ctx.tab.eles(locator, timeout=timeout)), None
-    ref, steps = chain
-    ele, err = _revive_ref(ctx, ref)
-    if err:
-        return [], err
-    if steps and steps[0][0] in ('>>', '>'):
-        ele = _as_frame(ele)
-    if not steps:
-        return [ele], None
-    for kind, arg in steps[:-1]:
         try:
-            ele = _ref_step(ele, kind, arg, timeout)
+            return list(ctx.tab.eles(locator, timeout=timeout)), None
         except BaseError as e:
             return [], f'{locator}：{e}'
-        if isinstance(ele, NoneElement):
-            return [], f'未找到：{locator}（timeout={timeout}s）'
-    kind, arg = steps[-1]
-    try:
-        if kind in _AXIS_NAMES:
-            ele = _ref_step(ele, kind, arg, timeout)
-            if isinstance(ele, NoneElement):
-                return [], f'未找到：{locator}（timeout={timeout}s）'
-            return [ele], None
-        eles = ele.eles(arg, timeout=timeout) if kind == '>>' else ele.children(arg, timeout=timeout)
-    except BaseError as e:
-        return [], f'{locator}：{e}'
-    return list(eles), None
+    return _chain_elements(ctx, chain[0], chain[1], timeout, locator)
 
 
 def _resolve(ctx, target, method):
@@ -851,9 +939,33 @@ def _collect_popups(ctx, before, timeout):
     return rows
 
 
+def _wait_expect(ctx, locator, timeout):
+    """点完之后等 expect 定位符出现；命中就缓存 @1…，供后续步骤直接点。"""
+    eles, err = _find_matches(ctx, locator, timeout)
+    if err:
+        _fail(err)
+    if eles:
+        _save_refs(ctx, eles)
+    return bool(eles)
+
+
 def cmd_click(ctx, a):
     before = set(ctx.browser.tab_ids)
-    _resolve(ctx, a.target, 'click').click()
+    attempts = 0
+    fallback = None
+    while True:
+        attempts += 1
+        ele = _resolve(ctx, a.target, 'click')
+        ele.click(by_js=a.by_js)
+        fallback = ele.click.fallback
+        if not a.expect:
+            break
+        if _wait_expect(ctx, a.expect, ctx.timeout):
+            break
+        if attempts > a.retry:
+            _fail(f'点击后没有出现预期结果：{a.expect!r}'
+                  f'（clicked {attempts} 次，timeout={ctx.timeout}s）')
+        print(f'[WARN] 第 {attempts} 次点击后没有出现 {a.expect!r}，重试', file=sys.stderr)
     popups = _collect_popups(ctx, before, ctx.timeout if a.wait_popup else .15)
     if a.wait_popup and not popups:
         _fail(f'点击后没有出现新标签页（timeout={ctx.timeout}s）')
@@ -865,11 +977,64 @@ def cmd_click(ctx, a):
         _save_ctx(ctx)
     result = {'clicked': a.target, 'tab_id': ctx.tab.tab_id, 'url': ctx.tab.url,
               'popups': popups, 'dialog': dialog}
+    if fallback:
+        result['fallback'] = fallback
+    if a.expect:
+        result['attempts'] = attempts
+        result['expect'] = a.expect
     lines = [f'已点击 {a.target}']
+    if fallback == 'finish-animations':
+        lines[0] += '（目标尺寸为 0，已先结束动画）'
+    elif fallback == 'js-click':
+        lines[0] += '（目标尺寸为 0，已改用 JS 点击）'
     lines += [f"新标签页：{p.get('page') or '-'}  {p['tab_id']}  {p.get('url', '')}" for p in popups]
     if dialog:
         lines.append(f"对话框：{dialog['type']}  {dialog['message']}（用 dialog --accept/--dismiss 处理）")
     _out(ctx, result, '\n'.join(lines))
+
+
+def _prepare_drag(ele):
+    """拖拽前滚动到可见；尺寸为 0 时复用 click 的「结束动画」兜底。"""
+    try:
+        ele.scroll.to_see()
+        rect = ele.rect.viewport_corners
+    except BaseError:
+        rect = None
+    _ensure_clickable(ele, rect)
+
+
+def cmd_drag(ctx, a):
+    if (a.to is None) == (a.offset is None):
+        _fail('drag 需要 <to> 或 --offset X,Y（二选一）')
+    if a.duration < 0:
+        _fail(f'--duration 不能为负数：{a.duration}')
+    src = _resolve(ctx, a.target, 'drag')
+    _prepare_drag(src)
+    try:
+        if a.offset is not None:
+            parts = a.offset.split(',')
+            if len(parts) != 2:
+                _fail(f'--offset 格式应为 X,Y（像素），收到：{a.offset!r}')
+            try:
+                dx, dy = int(parts[0]), int(parts[1])
+            except ValueError:
+                _fail(f'--offset 格式应为 X,Y（像素），收到：{a.offset!r}')
+            src.drag(dx, dy, duration=a.duration)
+            payload = {'drag': a.target, 'offset': [dx, dy], 'duration': a.duration}
+            text = f'已拖拽 {a.target} → 位移 {dx},{dy}'
+        else:
+            dst = _resolve(ctx, a.to, 'drag')
+            _prepare_drag(dst)
+            src.drag_to(dst, duration=a.duration)
+            payload = {'drag': a.target, 'to': a.to, 'duration': a.duration}
+            text = f'已拖拽 {a.target} → {a.to}'
+    except BaseError as e:
+        try:
+            src.owner.actions.release()
+        except Exception:
+            pass
+        _fail(f'拖拽失败：{e}')
+    _out(ctx, payload, text)
 
 
 def cmd_download(ctx, a):
@@ -885,6 +1050,22 @@ def cmd_download(ctx, a):
     _out(ctx, {'id': mission.id, 'name': mission.name, 'state': mission.state,
                'path': str(path) if path else None, 'url': mission.url, 'tab_id': mission.tab_id},
          f'下载{mission.state}：{path or mission.name or mission.url}')
+
+
+def cmd_upload(ctx, a):
+    ele = _resolve(ctx, a.target, 'upload')
+    paths = []
+    for f in a.files:
+        p = Path(f).expanduser()
+        if not p.is_file():
+            _fail(f'文件不存在：{p.resolve()}')
+        paths.append(str(p.resolve()))
+    try:
+        ele.click.to_upload(paths, by_js=a.by_js)
+    except BaseError as e:                 # 比如页面上根本没有 file input
+        _fail(f'上传失败：{e}（目标不是文件输入框？可试试 --by-js）')
+    _out(ctx, {'upload': a.target, 'files': paths},
+         '已上传 → ' + '、'.join(paths))
 
 
 def cmd_input(ctx, a):
@@ -1049,9 +1230,9 @@ def _wait_selector(ctx, a):
         try:
             eles, err = _find_matches(ctx, a.value, timeout=probe)
             if err:
-                # 对已失效的 @n 而言，hidden/detached 已经成立；定位链语法错误
-                # 仍由 _parse_ref_chain 抛出，不会被当成“元素消失”吞掉。
-                if a.state in ('hidden', 'detached') and _parse_ref_chain(a.value):
+                # 对已失效的 @n / 定位链而言，hidden/detached 已经成立；定位链语法
+                # 错误仍由 _parse_chain 抛出，不会被当成“元素消失”吞掉。
+                if a.state in ('hidden', 'detached') and _parse_chain(a.value):
                     return None
                 _fail(err)
             if a.state in ('attached', 'visible'):
@@ -1330,6 +1511,34 @@ def _needs_async(code):
     return bool(_AWAIT_RE.search(code))
 
 
+def _js_is_expr(code):
+    """`let x = js "…"` 里，代码是单表达式还是函数体。
+
+    含 `;`、换行，或显式以 return 开头 → 函数体（与围栏块一致）；
+    否则按单表达式求值（自动补 return），这样 `let t = js "document.title"` 也能用。
+    """
+    text = code.strip()
+    return not (text.startswith('return') or ';' in text or '\n' in text)
+
+
+def _run_js_wrapped(ctx, code, env, expr=False, where='js '):
+    """把 JS 代码包成函数体执行，注入 hb 变量表并统一错误行号。
+
+    围栏块与 `let x = js` 共用：包装方式、hb 注入、异常映射必须完全一致，
+    区别只有 expr（单表达式自动补 return）。
+    """
+    body = f'return ({code});' if expr else code
+    head = 'async function(){' if _needs_async(body) else 'function(){'
+    script = head + _JS_BLOCK_PRELUDE + body + '\n}'
+    try:
+        return ctx.tab.run_js(script, dict(env.variables))
+    except JavaScriptError as e:
+        desc = e.desc or str(e)
+        detail = desc.splitlines()[0] if desc else 'JS 执行出错'
+        inner = e.line - _JS_BLOCK_OFFSET if e.line else 0   # 代码内行号（1 起）
+        _fail(f'{where}第 {inner} 行：{detail}' if inner >= 1 else detail)
+
+
 def _exec_js_block(ctx, blk, args, env):
     """```js 围栏块：原文执行，不分词、不插值（${} 是 JS 自己的模板串）。
 
@@ -1342,15 +1551,7 @@ def _exec_js_block(ctx, blk, args, env):
     """
     if args.echo:
         print(f'+ {blk.raw}', file=sys.stderr)
-    head = 'async function(){' if _needs_async(blk.code) else 'function(){'
-    script = head + _JS_BLOCK_PRELUDE + blk.code + '\n}'
-    try:
-        r = ctx.tab.run_js(script, dict(env.variables))
-    except JavaScriptError as e:
-        desc = e.desc or str(e)
-        detail = desc.splitlines()[0] if desc else 'JS 执行出错'
-        inner = e.line - _JS_BLOCK_OFFSET if e.line else 0   # 块内行号（1 起）
-        _fail(f'js 块内第 {inner} 行：{detail}' if inner >= 1 else detail)
+    r = _run_js_wrapped(ctx, blk.code, env, where='js 块内')
     _out(ctx, {'result': r}, repr(r))
 
 
@@ -1569,8 +1770,10 @@ def cmd_stop(ctx, a):
 # ----------------------------------------------------------------脚本（.hb）
 
 def cmd_pick(ctx, a):
-    """点选：默认点一个元素 → 打印多种 .hb 定位写法并存 @1；`pick parent` 点两个 → 共同父元素。"""
-    from .picker import pick, pick_common   # 惰性导入：picker 要用 cli 里的 find/ref 工具
+    """点选：默认点一个元素；`pick parent` 共同父元素；`pick anchor` 生成 父 >> 子 定位。"""
+    from .picker import pick, pick_anchor, pick_common   # 惰性导入：picker 用 cli 的 find/ref 工具
+    if getattr(a, 'anchor', False) or getattr(a, 'mode', None) == 'anchor':
+        return pick_anchor(ctx, getattr(a, 'wait', 60))
     if getattr(a, 'mode', None) or getattr(a, 'parent', False):
         return pick_common(ctx, getattr(a, 'wait', 60))
     return pick(ctx, getattr(a, 'wait', 60))
@@ -1844,10 +2047,19 @@ class _ScriptEnv:
         self.name = ''                  # 当前脚本名（报错定位；嵌套 run 时切换）
         self.base_dir = Path.cwd()      # 嵌套 run 的相对路径解析基准
         self.depth = 0                  # run 嵌套层数（防循环调用）
+        self.retry_depth = 0            # retry 块嵌套层数（块内失败不立即 abort）
 
 
 class _AbortScript(Exception):
     """某行失败且未开 -c 时，用它展开递归执行栈。"""
+
+
+class _AttemptFailed(Exception):
+    """retry 块里的语句失败：先交给 _exec_retry 决定重试还是最终放弃。"""
+
+    def __init__(self, error):
+        super().__init__(str(error))
+        self.error = error
 
 
 def _emit_log(env, level, msg):
@@ -1880,6 +2092,18 @@ def _bi_let(ctx, env, cmd):
     pos = 2 if len(tokens) > 1 and tokens[1] == '=' else 1
     if len(tokens) > pos and tokens[pos] == 'exists':
         _let_exists(ctx, env, tokens[0], tokens[pos + 1:])
+        return
+    if len(tokens) > pos and tokens[pos] == 'js':
+        _let_js(ctx, env, tokens[0], tokens[pos + 1:])
+        return
+    if len(tokens) > pos and tokens[pos] == 'count':
+        _let_count(ctx, env, tokens[0], tokens[pos + 1:])
+        return
+    if len(tokens) > pos and tokens[pos] == 'newest_tab':
+        _let_newest_tab(ctx, env, tokens[0], tokens[pos + 1:])
+        return
+    if len(tokens) > pos and tokens[pos] == 'current_tab':
+        _let_current_tab(ctx, env, tokens[0], tokens[pos + 1:])
         return
     name, value = parse_let(tokens, qv, env.variables)
     env.variables[name] = value   # 值保留类型（数字/字符串/列表/变量引用）
@@ -1914,6 +2138,73 @@ def _let_exists(ctx, env, name, args):
     if eles:
         _save_refs(ctx, eles)   # 命中 → @1/@2… 就是这次的结果（接着 click @1 能用）
     env.variables[name] = bool(eles)
+
+
+def _check_let_name(name):
+    if not name.isidentifier():
+        raise ScriptError(f'变量名不合法：{name!r}（字母/数字/下划线，且不以数字开头）')
+    return name
+
+
+def _let_js(ctx, env, name, args):
+    """`let x = js "<code>"`：执行 JS 并把返回值按原生类型存进变量。
+
+    与 ```js 围栏块的区别只有一点：这里代码里的 ${} 会按 .hb 变量插值
+    （围栏块是原文，不插值，交给 JS 自己的模板串）。
+    """
+    _check_let_name(name)
+    if not args:
+        raise ScriptError('js 需要代码：let x = js "return document.title"')
+    if len(args) > 1:
+        raise ScriptError('js 代码请用引号包成一个参数：let x = js "return document.title"')
+    code = interpolate([args[0]], env.variables)[0]
+    value = _run_js_wrapped(ctx, code, env, expr=_js_is_expr(code), where='js ')
+    env.variables[name] = value
+    _out(ctx, {'let': name, 'value': value}, repr(value))
+
+
+def _let_count(ctx, env, name, args):
+    """`let n = count "<locator>" [超时]`：匹配个数（等到至少一个，超时返回 0）。"""
+    _check_let_name(name)
+    if not args:
+        raise ScriptError('count 需要定位符：let n = count ".el-table__row"')
+    if len(args) > 2:
+        raise ScriptError('count 用法：let n = count "定位符" [超时秒数]')
+    locator = interpolate([args[0]], env.variables)[0]
+    timeout = ctx.timeout
+    if len(args) == 2:
+        raw = interpolate([args[1]], env.variables)[0]
+        try:
+            timeout = float(raw)
+        except ValueError:
+            raise ScriptError(f'count 超时秒数不合法：{raw!r}') from None
+    eles, err = _find_matches(ctx, locator, timeout)
+    if err:
+        _fail(err)
+    if eles:
+        _save_refs(ctx, eles)   # 与 exists 一致：命中后 @1/@2… 就是这次结果
+    env.variables[name] = len(eles)
+
+
+def _let_newest_tab(ctx, env, name, args):
+    """`let t = newest_tab`：最近新建的标签页 target id（与 latest_tab 同序）。"""
+    _check_let_name(name)
+    if args:
+        raise ScriptError('newest_tab 不带参数：let t = newest_tab')
+    ids = list(ctx.browser.tab_ids)
+    if not ids:
+        raise ScriptError('当前没有标签页')
+    env.variables[name] = ids[0]
+
+
+def _let_current_tab(ctx, env, name, args):
+    """`let t = current_tab`：当前标签页 id（切走/close 后能 tab ${t} 回来）。"""
+    _check_let_name(name)
+    if args:
+        raise ScriptError('current_tab 不带参数：let t = current_tab')
+    if ctx.tab is None:
+        raise ScriptError('当前没有标签页')
+    env.variables[name] = ctx.tab.tab_id
 
 
 def _bi_sleep(ctx, env, cmd):
@@ -1966,6 +2257,8 @@ def _exec_stmt(ctx, ap, stmt, args, env):
     except (ScriptError, _CliError, BaseError, SystemExit) as e:
         # BaseError：库内错误（JS 抛异常、元素丢失等）不刷 traceback
         # SystemExit：argparse 参数错误（usage 已由 argparse 打印）
+        if env.retry_depth and not isinstance(e, SystemExit):
+            raise _AttemptFailed(e) from None   # 交给外层 retry；中间失败不计数、不打印
         env.failures += 1
         detail = '命令行参数不正确' if isinstance(e, SystemExit) else str(e)
         print(f'错误（{_where(env)}第 {stmt.lineno} 行）：{detail}', file=sys.stderr)
@@ -1994,6 +2287,9 @@ def _dispatch_stmt(ctx, ap, stmt, args, env):
     if isinstance(stmt, For):
         _exec_for(ctx, ap, stmt, args, env)
         return
+    if isinstance(stmt, Retry):
+        _exec_retry(ctx, ap, stmt, args, env)
+        return
     if isinstance(stmt, Assert):
         if not eval_expr(stmt.expr, env.variables):
             msg = ' '.join(interpolate(stmt.msg, env.variables))
@@ -2013,6 +2309,30 @@ def _loop_count(stmt, env):
         return max(0, int(raw))
     except (TypeError, ValueError):
         raise ScriptError(f'loop 次数不是整数：{raw!r}（变量未定义？）') from None
+
+
+def _exec_retry(ctx, ap, stmt, args, env):
+    """retry N: 块：失败就整块从头重跑；中间失败不累计 env.failures。"""
+    raw = value_of(stmt.count[0], False, env.variables, strict=True)
+    try:
+        total = max(0, int(raw))
+    except (TypeError, ValueError):
+        raise ScriptError(f'retry 次数不是整数：{raw!r}（变量未定义？）') from None
+    for attempt in range(1, total + 1):
+        env.retry_depth += 1
+        try:
+            _exec_stmts(ctx, ap, stmt.body, args, env)
+            if attempt > 1:
+                _emit_log(env, 'info', f'retry 第 {attempt} 次成功')
+            return
+        except _AttemptFailed as e:
+            if attempt >= total:
+                raise e.error from None   # 次数用尽：交给外层 _exec_stmt 记一次失败
+            _emit_log(env, 'warn',
+                      f'retry 第 {attempt}/{total} 次：{str(e.error).splitlines()[0]}')
+        finally:
+            env.retry_depth -= 1
+    # total == 0：与 loop 0 一致，不执行块
 
 
 def _exec_for(ctx, ap, stmt, args, env):
@@ -2269,7 +2589,8 @@ def _build_parser():
     p.set_defaults(fn=cmd_finish)
 
     p = sub.add_parser('find', help='查找元素，输出 @n 引用', parents=[common])
-    p.add_argument('locator', help='DSL 定位符，或 @n（可接 parent/next/prev 方向轴、>> 后代、> 子元素）')
+    p.add_argument('locator', help='DSL 定位符 / @n，都可接 >> 后代、> 直接子元素；'
+                                   '方向轴 parent/next/prev 需 @n 开头')
     p.add_argument('--all', action='store_true', help='不止前 10 条')
     p.add_argument('--index', type=int, default=None, metavar='N',
                    help='只取第 N 个匹配（1 起，负数从末尾算），结果重新编号为 @1')
@@ -2291,8 +2612,14 @@ def _build_parser():
         elif name == 'attr':
             p.add_argument('name', help='属性名')
         elif name == 'click':
+            p.add_argument('--by-js', action='store_true',
+                           help='用 JS click（默认真实鼠标；目标尺寸为 0 时会自动兜底）')
             p.add_argument('--wait-popup', action='store_true',
                            help='等待新标签页；回执包含 popups，但不自动切换')
+            p.add_argument('--expect', default=None, metavar='LOCATOR',
+                           help='点完等这个定位符出现才算成功（配合 --retry）')
+            p.add_argument('--retry', type=int, default=0, metavar='N',
+                           help='--expect 没出现时重新点击 N 次（默认 0）')
         p.set_defaults(fn=globals()[f'cmd_{name}'])
 
     p = sub.add_parser('download', help='点击触发下载并等待完成（复用 DownloadMission）', parents=[common])
@@ -2305,6 +2632,25 @@ def _build_parser():
     p.add_argument('--file-exists', choices=('rename', 'overwrite', 'skip'), default=None,
                    help='目标文件已存在时的策略')
     p.set_defaults(fn=cmd_download)
+
+    p = sub.add_parser('drag', parents=[common],
+                       help='拖拽：把 from 拖到 to，或用 --offset 做相对位移')
+    p.add_argument('target', help='被拖拽的元素（定位符或 @n）')
+    p.add_argument('to', nargs='?', default=None, help='拖到哪个元素（定位符或 @n）')
+    p.add_argument('--offset', default=None, metavar='X,Y', help='相对位移（像素），与 to 二选一')
+    p.add_argument('--duration', type=float, default=.5, help='拖动时长秒数（默认 0.5）')
+    p.set_defaults(fn=cmd_drag)
+
+    p = sub.add_parser('upload', parents=[common],
+                       help='上传文件：给「文件输入框」或「点击后弹选择框的区域」塞入文件',
+                       description='上传本地文件：目标可以是 input[type=file]，'
+                                   '也可以是「点了会弹出文件选择框」的区域。',
+                       epilog='已知限制：一次可以传多个文件，但只对允许 multiple 的控件有效；'
+                              '远端/虚拟机里的浏览器（CDP 在别的机器上）传的是本机路径。')
+    p.add_argument('target', help='定位符或 @n 引用（input[type=file] 或点击区域）')
+    p.add_argument('files', nargs='+', help='一个或多个本地文件路径（相对当前目录；~ 会展开）')
+    p.add_argument('--by-js', action='store_true', help='用 JS 触发点击（默认真实鼠标）')
+    p.set_defaults(fn=cmd_upload)
 
     p = sub.add_parser('parents', parents=[common],
                        help='祖先链：目标自身 + 所有父级，只报 tag / 稳定 id / 稳定 class（省略目标 = @1）')
@@ -2384,11 +2730,15 @@ def _build_parser():
     sub.add_parser('stop', help='关闭端口上的浏览器（含 --headless 起的无头实例）',
                    parents=[common]).set_defaults(fn=cmd_stop)
 
-    p = sub.add_parser('pick', help='在浏览器里点选元素：输出多种 .hb 定位写法，并存为 @1；'
-                                    '`pick parent` 点两个元素 → 最近的共同父元素',
+    p = sub.add_parser('pick', help='在浏览器里点选元素：高亮边框 + 滚轮选父级 + 属性面板，'
+                                    '输出多种 .hb 定位写法并存为 @1；'
+                                    '`pick anchor` 生成 父 >> 子 定位；`pick parent` 取共同父元素',
                        parents=[common])
-    p.add_argument('mode', nargs='?', default=None, choices=('parent', 'common', 'lca'),
-                   help='parent/common/lca：等两次点击，返回两个元素的最近共同父元素（存 @1）')
+    p.add_argument('mode', nargs='?', default=None, choices=('parent', 'common', 'lca', 'anchor'),
+                   help='anchor：点父节点 + 子节点（顺序不限）→ 生成 父 >> 子 定位（子存 @1）；'
+                        'parent/common/lca：两次点击 → 最近共同父元素（存 @1）')
+    p.add_argument('--anchor', action='store_true',
+                   help='同 pick anchor（hb shell / .hb 里裸词会被当变量，用这个不用加引号）')
     p.add_argument('--parent', action='store_true',
                    help='同 pick parent（hb shell / .hb 里裸词会被当变量，用这个不用加引号）')
     p.add_argument('--wait', type=float, default=60,

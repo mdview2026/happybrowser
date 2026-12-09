@@ -88,7 +88,7 @@ from dataclasses import dataclass, field
 _VAR_RE = re.compile(r'\$\{(\w+)\}')
 
 LOG_LEVELS = {'debug': 10, 'info': 20, 'warn': 30, 'error': 40}
-_BLOCK_HEADS = ('if', 'elif', 'else', 'loop', 'for')
+_BLOCK_HEADS = ('if', 'elif', 'else', 'loop', 'for', 'retry')
 _CMP_OPS = ('==', '!=', '<=', '>=', '<', '>')
 _FALSE_WORDS = {'', '0', 'false', 'no', 'none', 'off'}
 _FENCE_RE = re.compile(r'(`{3,})(.*)')     # 整行以 ≥3 个反引号开头 → 围栏行
@@ -146,6 +146,14 @@ class For:
     lineno: int
     name: str            # 循环变量名
     iterable: object     # ListLit（["a", "b"]）或 Lit（range(N) / 列表变量）
+    body: list
+
+
+@dataclass
+class Retry:
+    """retry N: 块：整块失败就从头重跑，最多 N 次（中间失败不累计失败数）。"""
+    lineno: int
+    count: list[str]     # 恰好一个 token（执行期求值后取整）
     body: list
 
 
@@ -294,7 +302,7 @@ def truthy(value):
         return value
     if isinstance(value, (int, float)):
         return value != 0
-    if isinstance(value, list):
+    if isinstance(value, (list, dict)):
         return len(value) > 0
     return str(value).lower() not in _FALSE_WORDS
 
@@ -637,6 +645,7 @@ class _Parser:
     def __init__(self, lines):
         self.lines = lines
         self.pos = 0
+        self.retry_depth = 0
 
     def parse_program(self):
         stmts = self.parse_block(0)
@@ -671,6 +680,8 @@ class _Parser:
             return self.parse_loop(indent, tokens)
         if head == 'for':
             return self.parse_for(indent, tokens)
+        if head == 'retry':
+            return self.parse_retry(indent, tokens)
         self.pos += 1
         if head == 'assert':
             return self.make_assert(ln.lineno, ln.rich)
@@ -721,6 +732,20 @@ class _Parser:
             raise ScriptError(_at(ln.lineno, 'loop 需要一个次数，如 loop 3:'))
         body = self.parse_body(indent, ln.lineno, 'loop', inline)
         return Loop(ln.lineno, _texts(count), body)
+
+    def parse_retry(self, indent, tokens):
+        ln = self.lines[self.pos]
+        count, inline = _split_head(tokens[1:], ln.lineno, 'retry')
+        if len(count) != 1:
+            raise ScriptError(_at(ln.lineno, 'retry 需要一个次数，如 retry 3:'))
+        self.retry_depth += 1
+        try:
+            if self.retry_depth > 3:
+                raise ScriptError(_at(ln.lineno, 'retry 最多嵌套 3 层'))
+            body = self.parse_body(indent, ln.lineno, 'retry', inline)
+        finally:
+            self.retry_depth -= 1
+        return Retry(ln.lineno, _texts(count), body)
 
     def parse_for(self, indent, tokens):
         ln = self.lines[self.pos]

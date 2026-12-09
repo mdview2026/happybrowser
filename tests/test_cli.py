@@ -952,3 +952,30 @@ def test_css_bypass_locator(port, server):
     # 非法选择器给明确报错，不静默变成「按文本搜」
     r = hb_raw('--port', port, 'find', 'css=div[')
     assert r.returncode != 0 and 'not a valid selector' in r.stderr
+
+
+def test_plain_locator_chain_head(port, server):
+    """链头可以直接写定位符：`find '.card >> .buy'` 不必先 find 成 @n。
+
+    多个链头取并集；css= 里的 `>` 仍然是 CSS 组合符；iframe 也能直接进。
+    """
+    hb(port, 'open', server)
+    # 直接对子元素操作（不改 @n 缓存）
+    assert hb(port, 'text', '.card >> .buy') == 'buy-A'          # 多个链头 → 取第一个
+    assert hb(port, 'text', '#c2 > h3') == 'Card B'              # 直接子元素
+    assert hb(port, 'text', '#wrap >> ul > .row') == '1'         # 多级
+    # find：每个链头都查，结果取并集（文档序）
+    inner = json.loads(hb(port, 'find', '.card >> .buy', '--json'))
+    assert [r['text'] for r in inner] == ['buy-A', 'buy-B']
+    rows = json.loads(hb(port, 'find', '@data-flag >> nothing-here', '--json'))
+    assert rows == []
+    # css= 的 `>` 不能被当成链分隔符；`>>` 后面仍可接 css=
+    refs = json.loads(hb(port, 'find', 'css=div.card > h3', '--json'))
+    assert [r['text'] for r in refs] == ['Card A', 'Card B']
+    refs = json.loads(hb(port, 'find', 'css=div.card >> .buy', '--json'))
+    assert [r['text'] for r in refs] == ['buy-A', 'buy-B']
+    # 链头是 iframe：直接进 frame 里找
+    assert hb(port, 'text', '#frm >> #in-btn') == 'inner'
+    # 普通定位符链找不到时和直接 find 一样：未找到 + 退出码 0
+    out = hb(port, 'find', '.card >> .nope')
+    assert '未找到' in out

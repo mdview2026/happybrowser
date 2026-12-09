@@ -80,6 +80,7 @@ frame.ele('#inside').text
 hb open https://example.com          & rem 打开页面（--new 新开标签页）
 hb open www.baidu.com                & rem 缺协议自动补：裸域名 → https，localhost/IP → http
 hb find "#kw"                        & rem DSL 定位，输出 @1/@2… 引用
+hb find ".card >> .buy"              & rem 链头可直接写定位符：>> 后代、> 直接子元素
 hb find ".item" --all               & rem 返回全部匹配（默认只列前 10 条）
 hb find ".item" --index 3           & rem 只取第 3 个匹配并编号 @1；--index -1 取最后一个
 hb snapshot                          & rem 语义快照；按钮/输入框/链接等直接获得 @n
@@ -89,6 +90,7 @@ hb wait url "/success"             & rem 等 URL；另有 wait load / wait js
 hb dialog --accept                  & rem 接受 alert/confirm/prompt；--dismiss 关闭
 hb help wait                         & rem 只看一个命令的完整帮助（无需连接浏览器）
 hb text "@2 >> .price"              & rem 在第 2 个匹配里继续找：>> 后代，> 直接子元素
+hb text "#c2 > h3"                 & rem 同理，链头直接写定位符：等价于先 find "#c2" 再 @1 > h3
 hb attr "@2 parent" id              & rem 方向轴：parent / next / prev（可 parent(2)、next(.btn)）
 hb parents "@1"                     & rem 祖先链：自身+所有父级，只报 tag / 稳定 id / 稳定 class
                                     & rem 省略目标 = @1；动态哈希 class、状态类（active）、生成式 id（el-id-9964-9140）自动滤掉
@@ -97,6 +99,11 @@ hb common "@1" "@2"                 & rem 两个目标的最近共同父元素�
 hb click "@1"                        & rem 按引用点击；JSON 回执带 popups/dialog
 hb click "#open" --wait-popup        & rem 等新标签，回执给它分配 pN（任务内），不自动切页
 hb download "#dl" --path .          & rem 点击下载并等待完成；支持 --rename / --file-exists
+hb upload "#f" a.xlsx b.xlsx        & rem 上传文件（input[type=file] 或点击区域；--by-js 用 JS 触发）
+hb click "@1" --by-js               & rem JS 点击（默认真实鼠标；目标尺寸为 0 时会自动兜底）
+hb click "#btn" --expect "#dlg" --retry 3   & rem 点完等预期元素；没出现就重新解析目标再点
+hb drag "#src" "#dst" --duration 0.5       & rem 拖拽到目标元素（真实鼠标按下→移动→松开）
+hb drag "#src" --offset 120,0              & rem 相对位移版
 hb input "@1" "关键词"               & rem 清空后输入
 hb press "@1" Enter                  & rem 按键：Enter / Tab / Escape / ArrowDown / ctrl+a（发真实按键事件）
 hb select "#city" "上海" --by value    & rem 下拉框选择：默认按选项文本，--by value / --by index
@@ -110,6 +117,8 @@ hb run flow.hb                       & rem 执行 .hb 脚本（单进程）；�
 hb shell                             & rem IPython 风格交互 shell：单进程长连接，变量/@n 跨输入保留
 hb stop                              & rem 关闭端口上的浏览器（含以前 --headless 起的无头实例）
 hb pick                              & rem 在浏览器里点一下元素 → 多种定位写法，并存为 @1
+                                     & rem （红框高亮 / 滚轮选父级 / 右下角属性面板）
+hb pick anchor                       & rem 先点父节点、再点子节点（顺序不限）→ find '父 >> 子'，子存 @1
 hb -e "find #kw" -e "input @1 'haha'"   & rem 代码直接当参数（AI 常用，不落盘；字符串加引号）
 hb --headless open https://a.com     & rem 无头模式：不占窗口
 hbh open https://a.com               & rem 等价 hb --headless（仓库根 hbh.bat）
@@ -117,12 +126,18 @@ hb                                   & rem 不带参数 → 打印帮助（退�
 ```
 
 引用按 backendNodeId 复活，页面跳转后失效（会明确报错，重新 find 即可）。
-`@n` 后面可以接定位链继续缩小范围：`@2 >> .price`（后代查找）、`@2 > .price`（直接子元素），
-支持多级（`@2 >> .body > .price`）；也可以先用方向轴移动：`@2 parent`（父元素）、
+定位链的**链头可以直接写定位符**，不必先 `find` 成 `@n`：`find '.card >> .buy'`、
+`click '@data-testid="x" >> button'`、`text '#list > li'`。`>>` 是后代、`>` 是直接子元素，
+支持多级（`'.card >> .body > .price'`）；`find` 的多个链头会取并集（文档序），
+`text/click/attr/…` 这类单目标命令取第一个。
+`@n` 后面同样可以接链；也可以先用方向轴移动：`@2 parent`（父元素）、
 `@2 next` / `@2 prev`（兄弟元素），带参数表示层数/序号/定位符（`parent(2)`、`next(2)`、`next(.btn)`），
 再继续接 `>>` / `>`；链式结果同样可直接作为 click/input/text/hl 的目标。
-`@n` 指向 iframe 时，`>>` / `>` 会进入那个 frame 的文档里找（同域、跨域都行，引用复活时自动包装成
-Frame 对象）；在 frame 里找到的引用，后续 text / input / press 照常可用。
+**方向轴 parent/next/prev 只支持 `@n` 开头**（链头是普通定位符时用 `>>` / `>`）。
+`>` 在链里是分隔符，所以 DSL 属性值里带 `>` 要加引号（`@title="a > b"`）；
+`css=` 选择器里的 `>` 是 CSS 组合符，不会被当分隔符（`find 'css=div.card > h3'` 仍是纯 CSS）。
+`@n` 或链头指向 iframe 时，`>>` / `>` 会进入那个 frame 的文档里找（同域、跨域都行，引用复活时
+自动包装成 Frame 对象）；在 frame 里找到的引用，后续 text / input / press 照常可用。
 高亮用 `outline`（不占布局、不挤动页面），元素原有的内联 outline 会先备份在页面侧，
 `hb nohl` 原样还原；典型用法是 `hb find …` → `hb hl` → `hb shot` 截图确认。
 `hb --help` 看全部子命令。
@@ -198,6 +213,8 @@ click "button && text*=发送"
 text "#last-message"
 ```
 
+脚本里同样可以直接写 `upload`（`upload "#f" a.xlsx b.xlsx`），无需额外包装。
+
 脚本语言向 Python 靠拢（冒号 + 缩进块、类型化值），够写一般的巡检/测试脚本：
 
 ```hb
@@ -224,6 +241,11 @@ if user == "tester":            ← 条件：and/or/not、==/!=/</>、in/not in�
 else:
     error 用户变量为空
 if user: debug 单行内联也可以
+
+retry 3:                        ← 整块失败就从头上重跑（最多 3 次）
+    run lib/menu_mark.hb "删除项目"
+    run lib/confirm.hb "确定"
+    ← 中间失败不累计；次数用尽才记 1 次失败（也可写 retry 3: 单行内联）
 ```
 
 JS 不用再跟引号较劲：多行、或同时含 `'` `"` 的代码写成 ```js 围栏块（Markdown 风格），
@@ -242,6 +264,10 @@ return q.value;                               // return 的值回显
   块内 `${…}` 是 JS 自己的模板串，不会被 `.hb` 插值（循环变量 `i` 也不会串进去）。
 - 标记不是 `js`、块里没代码、忘了闭栏，都在解析期报错（带开栏行号）；JS 里要输出一行 ``` 时用更长的开栏（````）。
 - 单行短探针仍可写 `js "return document.title"`（引号形式照旧做 `${}` 插值）。
+- 想把结果接进变量：`let x = js "…"`（代码里的 `${}` 会插值，这一点与围栏块相反）、
+  `let n = count ".el-table__row" 2`（等最多 2 秒，返回匹配个数）、`let t = newest_tab`
+  （最近新建标签页的 id，配合 `click … --wait-popup` / `tab ${t}` / `close` 收尾）、
+  `let back = current_tab`（当前页 id，切走/close 之后 `tab ${back}` 能回来）。
 
 ```bat
 hb run chat.hb          & rem 等价：hb chat.hb
@@ -342,6 +368,12 @@ hb pick --json         & rem 结构化输出（AI 友好）
 
 - 候选来源：`extension/lib/locator.js`——**和录制器同一套算法**（稳定 id/属性/class、
   文本片段、序号、父级锚点），所以你录制出来的脚本和手点出来的定位符风格一致。
+- 点选时鼠标下的元素画**红色边框**，右下角浮层列出可用于定位的属性（稳定 `id`/`class`、
+  `data-testid` 等测试钩子、`name`/`placeholder`/`aria-*`/`role`/`type`/`title`/`href` 等）
+  和一条祖先路径；`#app-17283`、`.css-1x2y3z` 这类**动态 id/class** 不列出，只折叠成
+  一行「已忽略动态：…」。
+- **滚轮 ↑/↓（或 ↑/↓ 键）沿父级链上下走**，右下角显示第几层；选好父级后点一下页面
+  就取这一层，不用精确点到它。高亮是独立覆盖层，不改页面元素的任何样式。
 - 复核：每条候选都真的走一遍 hb 的 `find`，报「唯一 / 第 n/m 个 / 找不到」，
   `--index` 该写几由它算好；找不到的（×）会标出来，别直接粘。
 - 点中的元素直接成为 `@1`，接着 `click @1` / `text @1` / `input @1 "…"` 就能用。
@@ -350,6 +382,16 @@ hb pick --json         & rem 结构化输出（AI 友好）
   同一个元素点了两次就返回它自己。`common` / `lca` 是同一模式的别名。
   在 `hb shell` / `.hb` 脚本里裸词会被当成变量（`pick parent` 报「变量未定义」），
   写 **`pick "parent"`** 或 **`pick --parent`**。
+- **`hb pick anchor`**：点两个元素（一个父节点 + 它里面的子元素），**顺序不限**，自动识
+  别谁包含谁，生成 `父定位符 >> 子定位符` 的写法，**目标永远是子元素**（存成 `@1`）：
+  ```bat
+  hb pick anchor        & rem 父节点唯一时一行搞定：find '#login-form >> #kw'
+  hb pick --anchor      & rem 同上；hb shell / .hb 里裸词是变量，用这个免加引号
+  ```
+  父节点自己也需要序号时给两行（逐行执行，最后一行才把子元素存成 `@1`）：
+  `find 'div && .box' --index 1` → `find '@1 >> input && .field'`。子元素在父节点里认不出
+  （同类太多）时会退回整页定位并明确说明。没有包含关系（两个兄弟）会报错，
+  要最近共同父元素用 `pick parent`。
 - 同款元素会额外给一条 `find … --all`（配合 `loop N:` 批量抓）。
 - 局限：只支持本文档 light DOM 里的元素（shadow DOM 拿不到可靠定位符；iframe 里的元素
   当前监听不到——先 `find "iframe"` 再操作，或用 `@1 >> …` 链）。

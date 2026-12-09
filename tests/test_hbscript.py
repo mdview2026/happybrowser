@@ -3,7 +3,7 @@
 import pytest
 
 from happybrowser.hbscript import (And, Assert, Cmp, Command, For, If, JsBlock, ListLit, Lit,
-                                   Loop, Not, Or, ScriptError, eval_expr, interpolate,
+                                   Loop, Not, Or, Retry, ScriptError, eval_expr, interpolate,
                                    parse_cond, parse_let, parse_script, tokenize, truthy)
 
 
@@ -374,3 +374,29 @@ def test_backticks_not_at_line_start_are_plain_tokens():
     assert script.commands[0].tokens == ['echo', 'a', '```', 'b']
     assert script.commands[1].tokens == ['echo', 'x ``` y']
     assert script.commands[2].tokens == ['find', '#x']
+
+
+# ---------------------------------------------------------------- retry 块
+def test_parse_retry_block_and_inline():
+    script = parse_script('retry 3:\n'
+                          '    echo a\n'
+                          '    echo b\n'
+                          'retry ${n}: echo one\n')
+    r1, r2 = script.commands
+    assert isinstance(r1, Retry) and r1.count == ['3']
+    assert [c.tokens for c in r1.body] == [['echo', 'a'], ['echo', 'b']]
+    assert isinstance(r2, Retry) and r2.count == ['${n}']
+    assert r2.body[0].tokens == ['echo', 'one']
+
+
+def test_parse_retry_errors_and_nesting_limit():
+    with pytest.raises(ScriptError, match='retry 需要一个次数'):
+        parse_script('retry:\n    echo x\n')
+    with pytest.raises(ScriptError, match='retry 语句块需要以冒号结尾'):
+        parse_script('retry 3\n    echo x\n')
+    with pytest.raises(ScriptError, match='最多嵌套 3 层'):
+        parse_script('retry 1:\n'
+                     '    retry 1:\n'
+                     '        retry 1:\n'
+                     '            retry 1:\n'
+                     '                echo deep\n')

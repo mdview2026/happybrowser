@@ -34,6 +34,13 @@ HTML = '''<!DOCTYPE html><html><head><title>hb-act</title><style>
   <div id="hov">hover me</div>
   <div id="dragger"></div>
   <a id="blank" href="frame.html" target="_blank">new tab</a>
+  <input type="file" id="upf">
+  <div id="uparea">upload area</div>
+  <input type="file" id="uparea_input" style="display:none">
+  <div id="zero" style="height:0;overflow:hidden" onclick="document.title='zero-clicked'">zero</div>
+  <button id="flaky">flaky</button>
+  <div id="drag-src" style="width:40px;height:40px;background:#0a0;position:absolute;left:10px;top:220px;"></div>
+  <div id="drag-dst" style="width:60px;height:60px;background:#a00;position:absolute;left:300px;top:220px;"></div>
   <div id="tall"></div>
   <p id="bottom-marker">bottom</p>
 </div>
@@ -42,6 +49,36 @@ HTML = '''<!DOCTYPE html><html><head><title>hb-act</title><style>
     document.getElementById('count').textContent =
       Number(document.getElementById('count').textContent) + 1;
   });
+  document.getElementById('uparea').addEventListener('click', function() {
+    document.getElementById('uparea_input').click();
+  });
+  window.flakyCount = 0;
+  document.getElementById('flaky').addEventListener('click', function() {
+    if (++window.flakyCount >= 2 && !document.getElementById('flaky-dlg')) {
+      const d = document.createElement('div');
+      d.id = 'flaky-dlg'; d.textContent = 'flaky dialog';
+      document.body.appendChild(d);
+    }
+  });
+  {
+    const ds = document.getElementById('drag-src');
+    let dragging = false, sx = 0, sy = 0, ox = 0, oy = 0;
+    ds.addEventListener('mousedown', function(e) {
+      dragging = true; sx = e.clientX; sy = e.clientY;
+      ox = parseFloat(ds.style.left) || 0; oy = parseFloat(ds.style.top) || 0;
+    });
+    document.addEventListener('mousemove', function(e) {
+      if (!dragging) return;
+      ds.style.left = (ox + e.clientX - sx) + 'px';
+      ds.style.top = (oy + e.clientY - sy) + 'px';
+    });
+    document.addEventListener('mouseup', function() {
+      if (dragging) {
+        dragging = false;
+        window.dragDone = {left: parseFloat(ds.style.left), top: parseFloat(ds.style.top)};
+      }
+    });
+  }
   const dg = document.getElementById('dragger');
   let sx=0, sy=0, ox=0, oy=0, dragging=false;
   dg.addEventListener('mousedown', function(e){dragging=true; sx=e.clientX; sy=e.clientY;
@@ -284,3 +321,87 @@ class TestActions:
     def test_actions_key_down_up(self, tab):
         from happybrowser._core.keys import make_input_data
         assert make_input_data(0, 'a') is not None  # 冒烟：数据构造可用
+
+
+class TestUpload:
+    def test_upload_file_input(self, tab, tmp_path):
+        f = tmp_path / 'a.txt'
+        f.write_text('hello', encoding='utf-8')
+        tab.ele('#upf').click.to_upload(str(f))
+        assert tab.run_js("return document.querySelector('#upf').files[0].name;") == 'a.txt'
+
+    def test_upload_click_area(self, tab, tmp_path):
+        f = tmp_path / 'b.txt'
+        f.write_text('hello', encoding='utf-8')
+        tab.ele('#uparea').click.to_upload(str(f))
+        assert tab.run_js(
+            "return document.querySelector('#uparea_input').files[0].name;") == 'b.txt'
+
+    def test_normal_click_after_upload(self, tab, tmp_path):
+        f = tmp_path / 'c.txt'
+        f.write_text('hello', encoding='utf-8')
+        tab.ele('#upf').click.to_upload(str(f))
+        before = int(tab.ele('#count').text)
+        tab.ele('#inc').click()
+        assert int(tab.ele('#count').text) == before + 1
+
+
+class TestZeroSizeClick:
+    def test_zero_size_element_click_hits_callback(self, tab):
+        tab.run_js("document.title='before-zero';")
+        ele = tab.ele('#zero')
+        ele.click()
+        assert tab.title == 'zero-clicked'
+        assert ele.click.fallback == 'js-click'
+
+
+class TestClickExpect:
+    def test_click_expect_retries_until_dialog(self, browser, tab, capsys, monkeypatch):
+        import json
+        from types import SimpleNamespace
+        from happybrowser import cli
+
+        monkeypatch.setattr(cli, '_save_ctx', lambda ctx: None)
+        tab.run_js("window.flakyCount = 0;"
+                   "const old = document.getElementById('flaky-dlg');"
+                   "if (old) old.remove();")
+        ctx = SimpleNamespace(browser=browser, tab=tab, timeout=.5, json=True,
+                              task=None, state={})
+        a = SimpleNamespace(target='#flaky', by_js=False, expect='#flaky-dlg', retry=3,
+                            wait_popup=False)
+        cli.cmd_click(ctx, a)
+        out = json.loads(capsys.readouterr().out)
+        assert out['attempts'] == 2 and out['expect'] == '#flaky-dlg'
+        assert tab.run_js("return window.flakyCount;") == 2
+        assert tab.run_js("return !!document.getElementById('flaky-dlg');") is True
+
+
+class TestDragCli:
+    def _ctx(self, browser, tab):
+        from types import SimpleNamespace
+        return SimpleNamespace(browser=browser, tab=tab, timeout=2, json=True,
+                               task=None, state={})
+
+    def test_drag_to_element(self, browser, tab, capsys):
+        from types import SimpleNamespace
+        from happybrowser import cli
+
+        tab.run_js("window.dragDone = null;"
+                   "const e = document.getElementById('drag-src');"
+                   "e.style.left = '10px'; e.style.top = '220px';")
+        a = SimpleNamespace(target='#drag-src', to='#drag-dst', offset=None, duration=.1)
+        cli.cmd_drag(self._ctx(browser, tab), a)
+        done = tab.run_js("return window.dragDone;")
+        assert done and done['left'] > 200
+
+    def test_drag_by_offset(self, browser, tab, capsys):
+        from types import SimpleNamespace
+        from happybrowser import cli
+
+        tab.run_js("window.dragDone = null;"
+                   "const e = document.getElementById('drag-src');"
+                   "e.style.left = '10px'; e.style.top = '220px';")
+        a = SimpleNamespace(target='#drag-src', to=None, offset='50,0', duration=.1)
+        cli.cmd_drag(self._ctx(browser, tab), a)
+        done = tab.run_js("return window.dragDone;")
+        assert done and 50 <= done['left'] <= 70

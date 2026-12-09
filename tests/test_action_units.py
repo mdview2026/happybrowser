@@ -4,6 +4,7 @@ import pytest
 
 from happybrowser import Keys
 from happybrowser._core.keys import make_input_data, keys_to_typing, modifierBit
+from happybrowser._units.clicker import Clicker
 from happybrowser._units.selector import SelectElement
 from happybrowser.errors import AlertExistsError
 
@@ -168,3 +169,96 @@ class TestSelectElement:
     def test_is_multi(self, single, multi):
         assert not single[1].is_multi
         assert multi[1].is_multi
+
+
+# ---------------------------------------------------------------- 零尺寸点击兜底
+class FakeStates:
+    is_enabled = True
+    is_displayed = True
+    is_in_viewport = True
+    is_covered = False
+
+
+class FakeRect:
+    def __init__(self, ele):
+        self._ele = ele
+
+    @property
+    def viewport_corners(self):
+        return self._ele.corners
+
+    @property
+    def viewport_click_point(self):
+        return 5, 5
+
+    @property
+    def viewport_midpoint(self):
+        return 5, 5
+
+
+class FakeOwner:
+    def __init__(self, ele):
+        self._ele = ele
+
+    def _run_cdp(self, method, **kwargs):
+        if method == 'DOM.getNodeForLocation':
+            return {'backendNodeId': self._ele._backend_id}
+        if method == 'Input.dispatchMouseEvent':
+            self._ele.mouse_events.append(kwargs)
+        return {}
+
+
+class FakeClickEle:
+    tag = 'div'
+    _backend_id = 1
+
+    def __init__(self, corners, finish_to=None):
+        self.corners = corners
+        self.finish_to = finish_to
+        self.js = []
+        self.mouse_events = []
+        self.owner = FakeOwner(self)
+        self.states = FakeStates()
+        self.rect = FakeRect(self)
+        self.scroll = self       # scroll.to_see()
+        self._clicker = Clicker(self)
+
+    @property
+    def click(self):
+        return self._clicker
+
+    def to_see(self):        # scroll.to_see()
+        pass
+
+    def _run_js(self, js):
+        self.js.append(js)
+        if 'getAnimations' in js and self.finish_to is not None:
+            self.corners = self.finish_to
+
+
+ZERO = ((10, 10), (10, 10), (10, 10), (10, 10))          # 宽高都为 0
+READY = ((10, 10), (110, 10), (110, 60), (10, 60))       # 正常尺寸
+
+
+class TestZeroSizeClickFallback:
+    def test_normal_size_no_fallback(self):
+        ele = FakeClickEle(READY)
+        assert ele.click(timeout=0) is ele
+        assert ele.click.fallback is None
+        assert not any('getAnimations' in j for j in ele.js)   # 不多调 JS
+        assert ele.mouse_events                                # 走真实鼠标
+
+    def test_finish_animations_restores_real_click(self):
+        ele = FakeClickEle(ZERO, finish_to=READY)
+        ele.click(timeout=0)
+        assert ele.click.fallback == 'finish-animations'
+        assert any('getAnimations' in j for j in ele.js)
+        assert ele.mouse_events                                # 恢复后仍是真实鼠标
+
+    def test_still_zero_falls_back_to_js_click(self):
+        ele = FakeClickEle(ZERO)
+        ele.click(timeout=0)
+        assert ele.click.fallback == 'js-click'
+        assert any('getAnimations' in j for j in ele.js)
+        assert 'this.click();' in ele.js
+        assert not ele.mouse_events                            # 没有真实鼠标点击
