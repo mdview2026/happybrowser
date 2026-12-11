@@ -1,5 +1,8 @@
 # happybrowser 需求索引（由 xm-mysql 用例转换得出）
 
+> 旧 P0/P1/P2 已在当前工作区实现；后续开发统一从
+> [development-plan.md](development-plan.md) 接手。下列三份文档保留作原始需求与实现背景。
+
 这三份需求都来自把 `E:\Study\crawler\project\xm-mysql\` 的 DrissionPage 用例转成
 `F:\Study\happybrowser\project\xm-mysql\` 下 `.hb` 脚本时的实测卡点。
 每份文档都是**可直接开工**的：有 CLI 规格、实现位置（文件:行号）、测试要求、文档要求、验收清单。
