@@ -3,7 +3,66 @@
 —— 遵循其许可：仅限个人学习与合法非盈利用途，商用需上游授权）。
 改造点：M5 增补 FrameStates（随 Frame 对象收录）。"""
 from .._functions.web import location_in_viewport_js
-from ..errors import CDPError, NoRectError, PageDisconnectedError, ElementLostError
+from ..errors import (CDPError, ContextLostError, ElementLostError, JavaScriptError,
+                      NoRectError, PageDisconnectedError)
+
+# A1：统一的 visible 语义（wait/expect 与 is_visible 共用）。
+# 只用标准 DOM/CSSOM，不含任何站点知识：
+# - 必须仍连接在文档上；
+# - display:none / opacity:0 / content-visibility:hidden 影响整棵子树，逐层向上检查；
+# - visibility 可继承、也可被子元素覆盖，因此只看元素自身的计算值；
+# - getClientRects() 非空，且实际布局宽、高都 > 0；
+# - 同源 iframe：宿主被隐藏时 frame 内的元素同样不算可见（跨域拿不到 frameElement，按可见处理）；
+# - 屏幕外（不在 viewport 内）**不算**隐藏：visible 不是 clickable。
+_VISIBLE_JS = r'''
+var el = this;                              // 包在 function(){} 里，this 就是元素
+// display / opacity / content-visibility 会作用于整棵子树 → 逐层向上检查
+function hbAncestorsShown(node, win) {
+  var depth = 0;
+  while (node && depth++ < 64) {
+    if (node.nodeType === 11) {            // ShadowRoot / DocumentFragment
+      node = node.host || null;
+      continue;
+    }
+    if (node.nodeType !== 1) break;
+    var cs = win.getComputedStyle(node);
+    if (!cs) break;
+    if (cs.display === 'none') return false;
+    if (cs.opacity === '0') return false;
+    if (cs.contentVisibility === 'hidden') return false;
+    node = node.parentNode;
+  }
+  return true;
+}
+function hbVisible(node, depth) {
+  if (!node || node.nodeType !== 1) return false;
+  if (!node.isConnected) return false;
+  var doc = node.ownerDocument;
+  var win = doc && doc.defaultView;
+  if (!win || typeof win.getComputedStyle !== 'function') return false;
+  // visibility 可继承、也可被子元素覆盖 → 只看这一层自己的计算值
+  var own = win.getComputedStyle(node);
+  if (!own) return false;
+  if (own.visibility === 'hidden' || own.visibility === 'collapse') return false;
+  if (!hbAncestorsShown(node, win)) return false;
+  var rects = node.getClientRects();
+  if (!rects || rects.length === 0) return false;
+  var w = 0;
+  var h = 0;
+  for (var i = 0; i < rects.length; i++) {
+    w = Math.max(w, rects[i].width);
+    h = Math.max(h, rects[i].height);
+  }
+  if (!(w > 0) || !(h > 0)) return false;
+  if (depth <= 0) return true;
+  var frame = null;
+  try { frame = win.frameElement; } catch (e) { frame = null; }
+  return frame ? hbVisible(frame, depth - 1) : true;
+}
+return hbVisible(el, 16);
+'''
+
+_STATE_ERRORS = (ElementLostError, PageDisconnectedError, ContextLostError, JavaScriptError)
 
 
 class ElementStates(object):
@@ -17,6 +76,28 @@ class ElementStates(object):
     @property
     def is_checked(self):
         return self._ele._run_js('return this.checked;')
+
+    @property
+    def is_visible(self):
+        """A1：统一可见性（wait/expect 的唯一判定入口）。
+
+        与 ``is_displayed`` 的区别：``is_displayed`` 只看元素自身的 display/visibility/hidden
+        （clicker 的零尺寸兜底路径依赖它，语义保持不变）；``is_visible`` 额外排除祖先
+        display:none、祖先 opacity:0、content-visibility:hidden、零尺寸和隐藏的同源 iframe 宿主。
+        屏幕外元素仍是 visible。元素已脱离文档/上下文销毁时返回 False。
+        """
+        try:
+            return bool(self._ele._run_js(_VISIBLE_JS))
+        except _STATE_ERRORS:
+            return False
+
+    @property
+    def is_attached(self):
+        """只要求还在文档里（含隐藏、零尺寸）：attached 语义。"""
+        try:
+            return bool(self._ele._run_js('return this.isConnected;'))
+        except _STATE_ERRORS:
+            return False
 
     @property
     def is_displayed(self):

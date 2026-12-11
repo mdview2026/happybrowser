@@ -939,14 +939,48 @@ def _collect_popups(ctx, before, timeout):
     return rows
 
 
-def _wait_expect(ctx, locator, timeout):
-    """点完之后等 expect 定位符出现；命中就缓存 @1…，供后续步骤直接点。"""
-    eles, err = _find_matches(ctx, locator, timeout)
-    if err:
-        _fail(err)
-    if eles:
-        _save_refs(ctx, eles)
-    return bool(eles)
+def _state_ok(ele, state):
+    """A1：attached/visible 的唯一判定入口，wait 与 click --expect 共用。
+
+    attached 只要求还在文档里；visible 走 Element.states.is_visible（祖先隐藏、零尺寸、
+    同源 iframe 宿主隐藏都算不可见，屏幕外仍算可见）。
+    """
+    if state == 'attached':
+        return ele.states.is_attached
+    return ele.states.is_visible
+
+
+_WAIT_STATES = ('attached', 'visible')
+
+
+def _poll_matches(ctx, locator, deadline):
+    """在 deadline 之前反复短探测定位符，返回 (eles, err)。
+
+    每一轮只花最多 .1s，剩下的时间留给状态判断与下一次探测；这样多个等待点共享同一个
+    总超时预算，而不是每轮内部各等一次完整 timeout。
+    """
+    remaining = deadline - time.monotonic()
+    probe = max(0, min(.1, remaining))
+    return _find_matches(ctx, locator, timeout=probe)
+
+
+def _wait_expect(ctx, locator, timeout, state='visible'):
+    """点完之后等 expect 定位符出现**且**达到 state；命中就缓存 @1…，供后续步骤直接点。
+
+    A1 前这里只要求「找到元素」，隐藏的常驻弹窗也会算成功。现在默认要求 visible，
+    需要纯 DOM 语义时用 --expect-state attached。
+    """
+    deadline = time.monotonic() + max(0, timeout)
+    while True:
+        eles, err = _poll_matches(ctx, locator, deadline)
+        if err:
+            _fail(err)
+        if any(_state_ok(e, state) for e in eles):
+            _save_refs(ctx, eles)
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(.05)
 
 
 def cmd_click(ctx, a):
@@ -960,12 +994,13 @@ def cmd_click(ctx, a):
         fallback = ele.click.fallback
         if not a.expect:
             break
-        if _wait_expect(ctx, a.expect, ctx.timeout):
+        if _wait_expect(ctx, a.expect, ctx.timeout, a.expect_state):
             break
         if attempts > a.retry:
-            _fail(f'点击后没有出现预期结果：{a.expect!r}'
-                  f'（clicked {attempts} 次，timeout={ctx.timeout}s）')
-        print(f'[WARN] 第 {attempts} 次点击后没有出现 {a.expect!r}，重试', file=sys.stderr)
+            _fail(f'点击后没有出现预期结果：{a.expect!r}（state={a.expect_state}，'
+                  f'clicked {attempts} 次，timeout={ctx.timeout}s）')
+        print(f'[WARN] 第 {attempts} 次点击后没有出现 {a.expect!r}'
+              f'（state={a.expect_state}），重试', file=sys.stderr)
     popups = _collect_popups(ctx, before, ctx.timeout if a.wait_popup else .15)
     if a.wait_popup and not popups:
         _fail(f'点击后没有出现新标签页（timeout={ctx.timeout}s）')
@@ -982,6 +1017,7 @@ def cmd_click(ctx, a):
     if a.expect:
         result['attempts'] = attempts
         result['expect'] = a.expect
+        result['expect_state'] = a.expect_state
     lines = [f'已点击 {a.target}']
     if fallback == 'finish-animations':
         lines[0] += '（目标尺寸为 0，已先结束动画）'
@@ -1220,33 +1256,33 @@ def cmd_snapshot(ctx, a):
 
 
 def _wait_selector(ctx, a):
-    """轮询 DSL/@n 链，四种状态共用一个总超时（而不是每个阶段各等一次）。"""
+    """轮询 DSL/@n 链，四种状态共用一个总超时（而不是每个阶段各等一次）。
+
+    attached/visible 走与 click --expect 同一个 _state_ok：多匹配时任意一个满足即可。
+    hidden 要求**所有**匹配都不可见（避免两个匹配里一个隐藏就立刻返回）；不存在也算满足。
+    """
     deadline = time.monotonic() + ctx.timeout
     while True:
-        remaining = deadline - time.monotonic()
-        # 每次只做短探测，把剩余时间留给状态判断；否则 hidden/detached 可能
-        # 在条件已满足后仍卡在下一次 find 的内部等待里。
-        probe = max(0, min(.1, remaining))
         try:
-            eles, err = _find_matches(ctx, a.value, timeout=probe)
+            eles, err = _poll_matches(ctx, a.value, deadline)
             if err:
                 # 对已失效的 @n / 定位链而言，hidden/detached 已经成立；定位链语法
                 # 错误仍由 _parse_chain 抛出，不会被当成“元素消失”吞掉。
                 if a.state in ('hidden', 'detached') and _parse_chain(a.value):
                     return None
                 _fail(err)
-            if a.state in ('attached', 'visible'):
-                if eles and (a.state == 'attached' or eles[0].states.is_displayed):
-                    _save_refs(ctx, eles)
-                    return eles[0]
+            if a.state in _WAIT_STATES:
+                for ele in eles:
+                    if _state_ok(ele, a.state):
+                        _save_refs(ctx, eles)
+                        return ele
             else:
                 if not eles:
                     return None              # hidden / detached：不存在即满足
-                # DOM.describeNode 对已脱离的 backendNodeId 仍可能返回节点；
-                # isConnected 才能可靠区分“隐藏但还连着”与 detached。
-                if eles[0].run_js('return this.isConnected;') is False:
-                    return None             # hidden 语义也包含 detached
-                if a.state == 'hidden' and not eles[0].states.is_displayed:
+                # hidden 语义也包含 detached：全都脱离文档时算满足。
+                alive = [e for e in eles if e.states.is_attached]
+                if not alive or (a.state == 'hidden'
+                                 and not any(e.states.is_visible for e in alive)):
                     return None
                 # detached 且节点仍连接时继续等。
         except (ElementLostError, ContextLostError):
@@ -2617,7 +2653,9 @@ def _build_parser():
             p.add_argument('--wait-popup', action='store_true',
                            help='等待新标签页；回执包含 popups，但不自动切换')
             p.add_argument('--expect', default=None, metavar='LOCATOR',
-                           help='点完等这个定位符出现才算成功（配合 --retry）')
+                           help='点完等这个定位符达到 --expect-state 才算成功（配合 --retry）')
+            p.add_argument('--expect-state', choices=_WAIT_STATES, default='visible',
+                           help='--expect 要求的状态：visible（默认，隐藏弹窗不算）/ attached（仅 DOM 存在）')
             p.add_argument('--retry', type=int, default=0, metavar='N',
                            help='--expect 没出现时重新点击 N 次（默认 0）')
         p.set_defaults(fn=globals()[f'cmd_{name}'])

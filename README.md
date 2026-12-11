@@ -101,7 +101,8 @@ hb click "#open" --wait-popup        & rem 等新标签，回执给它分配 pN�
 hb download "#dl" --path .          & rem 点击下载并等待完成；支持 --rename / --file-exists
 hb upload "#f" a.xlsx b.xlsx        & rem 上传文件（input[type=file] 或点击区域；--by-js 用 JS 触发）
 hb click "@1" --by-js               & rem JS 点击（默认真实鼠标；目标尺寸为 0 时会自动兜底）
-hb click "#btn" --expect "#dlg" --retry 3   & rem 点完等预期元素；没出现就重新解析目标再点
+hb click "#btn" --expect "#dlg" --retry 3   & rem 点完等预期元素**可见**；没出现就重新解析目标再点
+hb click "#btn" --expect "#dlg" --expect-state attached  & rem 只要求进 DOM（隐藏也算）
 hb drag "#src" "#dst" --duration 0.5       & rem 拖拽到目标元素（真实鼠标按下→移动→松开）
 hb drag "#src" --offset 120,0              & rem 相对位移版
 hb input "@1" "关键词"               & rem 清空后输入
@@ -330,6 +331,18 @@ hb wait js "return window.appReady === true"   & rem 反复执行，直到 JS �
 
 元素等待命中后会把匹配缓存为 `@1`，可直接接 `text @1`。核心库对应
 `tab.wait.url_change(..., exact=True)`、`tab.wait.load_state()`、`tab.wait.function()`。
+
+`click --expect` 与 `wait selector --state visible/attached` 共用同一套判定
+（`_state_ok()` → `Element.states.is_visible` / `.is_attached`），不再各自实现：
+
+- **visible** 要求：仍在文档中；元素自身或祖先不是 `display:none`、`opacity:0`、
+  `content-visibility:hidden`；自身 `visibility` 不是 `hidden/collapse`；`getClientRects()` 非空
+  且布局宽、高都 > 0；同源 iframe 宿主被隐藏时，frame 内的元素也不算可见。
+- **屏幕外不算隐藏**：元素在视口外但布局正常仍是 visible（visible ≠ clickable）。
+- **多匹配**：`visible`/`attached` 只要任意一个匹配满足就算成功（不再只看第一个）；
+  `hidden` 要求所有匹配都不可见，元素不存在也算满足。
+- `is_displayed` 保持旧语义（只看自身样式），clicker 的零尺寸兜底路径不受影响；
+  需要完整可见性时用 `states.is_visible`。
 
 JavaScript 对话框用 `dialog` 查看/处理：无参数只读；`--accept` 接受，`--dismiss` 取消，
 `--accept --text "内容"` 填 prompt；`--accept --next` 可预置处理下一次操作触发的弹窗。

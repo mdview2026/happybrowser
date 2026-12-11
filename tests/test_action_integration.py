@@ -368,7 +368,7 @@ class TestClickExpect:
         ctx = SimpleNamespace(browser=browser, tab=tab, timeout=.5, json=True,
                               task=None, state={})
         a = SimpleNamespace(target='#flaky', by_js=False, expect='#flaky-dlg', retry=3,
-                            wait_popup=False)
+                            expect_state='visible', wait_popup=False)
         cli.cmd_click(ctx, a)
         out = json.loads(capsys.readouterr().out)
         assert out['attempts'] == 2 and out['expect'] == '#flaky-dlg'

@@ -258,12 +258,27 @@ hb [10]> wait js "return window.appReady === true"
 等待使用当前 `--timeout`；selector 成功后结果存为 `@1`。URL 默认按“包含”匹配，可加
 `--exact` / `--exclude`。JS 与 `js` 命令一样写函数体，返回真值即完成。
 
+`--state visible` 与 `click --expect` 用的是同一套可见性判定：自身或祖先 `display:none`、
+`opacity:0`、`content-visibility:hidden`、自身 `visibility:hidden`、零宽/零高、以及隐藏的
+同源 iframe 宿主都算**不可见**；屏幕外但布局正常仍算可见。`visible`/`attached` 多匹配时
+任意一个满足即可，`hidden` 要求所有匹配都不可见。
+
 `dialog` 无参数查看当前 JavaScript 对话框，`--accept` / `--dismiss` 处理，prompt 可用
 `--accept --text "内容"`。若下一条命令会触发弹窗，先 `dialog --accept --next` 再操作。
 模态弹窗可能阻塞另一个新进程的 CDP 初始化，优先留在当前 shell/脚本里处理。
 
 `click` 的 JSON 回执会包含 `popups` 和 `dialog`；`click "#open" --wait-popup` 会显式等待
-新标签，但不会自动切过去。`download "#dl" --path . --rename "data.txt"` 封装点击下载、
+新标签，但不会自动切过去。
+
+```
+hb [11]> click "#open" --expect "#dlg" --retry 3
+hb [12]> click "#open" --expect "#dlg" --expect-state attached
+```
+
+`--expect` 默认只接受**可见**的目标（隐藏的常驻弹窗不再算成功）；确实只关心 DOM 时
+加 `--expect-state attached`。失败回执包含 expect、`state=`、点击次数与 timeout。
+`--retry N` 表示没等到就重新解析目标再点，总尝试次数是 N+1。
+`download "#dl" --path . --rename "data.txt"` 封装点击下载、
 捕获 DownloadMission 与等待完成，文件冲突可加 `--file-exists rename|overwrite|skip`。
 `upload "#f" a.xlsx b.xlsx` 给文件输入框或「点击后弹选择框的区域」塞入本地文件
 （`--by-js` 用 JS 触发；多文件只对允许 `multiple` 的控件有效）。`click` 默认真实鼠标，

@@ -79,7 +79,23 @@ lxml 已全部内化或移除）。本文按「什么不用改 / 怎么改 / 什
 | `attach_options` 的 `co._ua_set = True` 保险 | 删除；接管语义三原则内建，无头比对重启不复存在 |
 | ai_studio `tab.listen.start(targets)` + `for packet in tab.listen.steps(): packet.response.body` | **原样可用**；body 为 json 时自动 loads 成 dict |
 
-## 五、已知差异与限制
+## 五、A1 语义变更：可见性判定（迁移须知）
+
+统一后的判定入口：`Element.states.is_visible` / `.is_attached`；
+CLI 侧 `wait selector --state visible/attached` 与 `click --expect` 共用同一套语义。
+
+| 场景 | 旧行为 | 新行为 |
+|---|---|---|
+| `click --expect` 命中隐藏弹窗 | 算成功（假成功） | 默认失败；需要时加 `--expect-state attached` |
+| `wait selector --state visible` 祖先 `display:none` / 零尺寸 / `opacity:0` | 算可见 | 算不可见 |
+| 屏幕外但布局正常的元素 | — | 算可见（visible ≠ clickable） |
+| `wait selector --state hidden` 多匹配 | 只看第一个匹配 | 要求所有匹配都不可见 |
+| `states.is_displayed` | 只看自身 style/hidden 属性 | **不变**（clicker 零尺寸兜底路径依赖它） |
+
+旧代码里用 `is_displayed` 过滤可见元素的地方，如果目的是“用户真的看得到”，
+请改用 `is_visible`；`is_displayed` 保留给“元素自身样式没关掉”这种粗判定。
+
+## 六、已知差异与限制
 
 - **浏览器级监听在 Chrome 157 失效**（`browser.listen.start(...)` 捕获为空）：
   browser 会话 `Fetch.enable` 后 `requestPaused` 不再到达（上游 fork 实测同样）。

@@ -163,7 +163,7 @@ eles = tab.eles('.item')                 # ElementsList（list 子类）
 
 ele.tag / ele.text / ele.raw_text / ele.html / ele.inner_html / ele.attrs / ele.attr(name)
 ele.value; ele.src; ele.rect.midpoint / .viewport_location / ...
-ele.states.is_displayed / .has_rect / .is_clickable / .is_in_viewport
+ele.states.is_displayed / .is_visible / .is_attached / .has_rect / .is_clickable / .is_in_viewport
 ele.click(by_js=None, timeout=None)      # by_js=None 自动判定（吸收 drission_utils Clicker 补丁思路）
 ele.input(value, clear=True); ele.clear(); ele.focus(); ele.hover()
 ele.check(True); ele.select.by_text('A') # selector 挂件
