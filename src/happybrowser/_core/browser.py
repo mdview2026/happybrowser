@@ -205,6 +205,43 @@ class Browser(Messenger):
             return self.get_tab(id_or_num=ids[0])
         return self.new_tab()
 
+    def active_tab(self, title_hint=None, probe_timeout=1.5, max_probe=4):
+        """取「当前正在显示」的那个标签页（多 target 应用必备）。
+
+        Chromium 系宿主应用（WebView2 嵌入浏览器、Electron、多标签阅读器…）里
+        每个标签页都是独立的 page target。非活动那个仍然能连、能发命令，但渲染器
+        被挂起/限流：每条 CDP 要等 ~5s，「看起来能用，实际慢到不可用」。
+
+        判定顺序：
+          1. title_hint 命中 target 标题的优先（宿主窗口标题通常就是当前文档标题）
+          2. 按顺序探测，`probe_timeout` 内应答的才算命中
+          3. 全都超时就退回第一个（至少不会报错），真的没 target 就新开一个
+
+        标题取自浏览器级 `Target.getTargets`，不走页面级 CDP：挂起的标签页
+        取一次标题本身就可能卡 ~5s，那正好抵消了这个方法的意义。
+
+        :param title_hint: 宿主窗口标题（或其中一段），可为 None
+        :param probe_timeout: 单次探测超时（秒）
+        :param max_probe: 最多探测几个候选（隐藏标签每个都要耗一个 probe_timeout）
+        :return: Tab
+
+        例（WebView2 桌面应用）：
+            b = Browser.attach('127.0.0.1:9333')
+            tab = b.active_tab(win32gui.GetWindowText(hwnd))
+        """
+        ids = self.tab_ids
+        if not ids:
+            return self.new_tab()
+        if title_hint:
+            infos = self._run_cdp('Target.getTargets')['targetInfos']
+            titles = {i['targetId']: i.get('title') or '' for i in infos}
+            ids = sorted(ids, key=lambda i: 0 if title_hint in titles.get(i, '') else 1)
+        for tab_id in ids[:max_probe]:
+            tab = Tab(self, tab_id, self._browser_id)
+            if tab.responsive(probe_timeout):
+                return tab
+        return Tab(self, ids[0], self._browser_id)
+
     def _tab_ids(self, context_id):
         tabs = [i['targetId'] for i in self._run_cdp('Target.getTargets')['targetInfos']
                 if i['browserContextId'] == context_id and i['type'] in ('page', 'webview')

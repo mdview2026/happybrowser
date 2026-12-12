@@ -71,6 +71,24 @@ frame = tab.ele('iframe')
 frame.ele('#inside').text
 ```
 
+### 多 target 宿主应用：挑「当前正在显示」的那个标签页
+
+WebView2 嵌浏览器的桌面应用（多标签阅读器、Electron 应用……）里，**每个标签页都是一个
+独立 page target**。非活动那个仍然能连、能发命令，但渲染器被挂起/限流 —— 每条 CDP 要等
+~5 秒，「看着能用，实际慢到不可用」：开个新标签、`Ctrl+Tab` 切过去，脚本里下一步就卡住。
+
+`Browser.active_tab()` 就是干这个的：优先标题命中宿主窗口标题的 target，再按 CDP 往返
+延迟筛，`probe_timeout` 内没应答的当作被挂起。
+
+```python
+b = Browser.attach('127.0.0.1:9333')                 # WebView2 的调试口
+tab = b.active_tab(title_hint=win32gui.GetWindowText(hwnd))
+assert tab.responsive()                              # 想单独探一下也行
+```
+
+配合「动作前先确认」的用法：开新标签 / 切标签之后重新取一次 active tab，就不会再撞上
+5 秒限流（切过去的瞬间 `/json` 里的标题已经变了，比等一条慢命令更快发现）。
+
 ## 命令行 hb（人工 / AI 通用）
 
 `hb.bat`（仓库根）或 PATH 上的 `hb` 命令——独立进程、状态落盘（`~/.happybrowser/state_{port}.json`），

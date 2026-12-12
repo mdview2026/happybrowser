@@ -40,6 +40,20 @@ class Tab(PageBase):
         else:
             self._browser.close_tabs(self.tab_id)
 
+    def responsive(self, timeout=1.5):
+        """这个标签页的渲染器还醒着吗（一次极轻的 Runtime.evaluate 往返）。
+
+        多 target 宿主应用（WebView2/Electron）会把非活动标签的渲染器挂起，
+        此时命令不报错但每条要等几秒；`TimeoutError`/异常都算没醒。
+        """
+        from time import perf_counter
+        t0 = perf_counter()
+        try:
+            self._run_cdp('Runtime.evaluate', expression='1', _timeout=timeout)
+        except Exception:
+            return False
+        return perf_counter() - t0 <= timeout
+
     # ----------内部----------
     def _on_disconnect(self):
         Tab._TABS.pop(self._target_id, None)
